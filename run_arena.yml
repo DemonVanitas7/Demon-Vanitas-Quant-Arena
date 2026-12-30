@@ -1,0 +1,77 @@
+name: Demon-Vanitas Legendary Quant Arena v2 (1H Option A)
+
+on:
+  workflow_dispatch:
+    inputs:
+      division:
+        description: "Division to run (all | div1 | div2 | div3)"
+        required: true
+        default: "all"
+        type: choice
+        options:
+          - all
+          - div1
+          - div2
+          - div3
+      mode:
+        description: "Run mode (full_arena | fetch_only | offline_cached)"
+        required: true
+        default: "full_arena"
+        type: choice
+        options:
+          - full_arena
+          - fetch_only
+          - offline_cached
+      risk_pct:
+        description: "Risk per trade decimal (0.005 = 0.5% Playbook std, 0.01 = 1.0% post-lock A+)"
+        required: true
+        default: "0.005"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  legendary-arena:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Restore Twelve Data 1H Parquet Cache
+        uses: actions/cache@v4
+        with:
+          path: data_cache
+          key: td-1h-cache-v2-${{ github.run_id }}
+          restore-keys: |
+            td-1h-cache-v2-
+            td-1h-cache-
+
+      - name: Execute Legendary 1H Quant Arena v2 (Option A + Playbook Guardrails)
+        env:
+          TWELVEDATA_API_KEY: ${{ secrets.TWELVEDATA_API_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          ARENA_DIVISION: ${{ github.event.inputs.division }}
+          ARENA_MODE: ${{ github.event.inputs.mode }}
+          ARENA_RISK_PCT: ${{ github.event.inputs.risk_pct }}
+        run: python arena_runner.py
+
+      - name: Upload Separate Monthly Return & Expectancy Reports
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: legendary-arena-v2-reports-${{ github.run_number }}
+          path: reports/
+          retention-days: 90
