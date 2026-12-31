@@ -1,27 +1,29 @@
-name: Demon-Vanitas Legendary Quant Arena v2 (1H Option A)
+name: Demon-Vanitas Legendary Quant Arena v2.1 (Round 2 Finals)
 
 on:
   workflow_dispatch:
     inputs:
       division:
-        description: "Division to run (all | div1 | div2 | div3)"
+        description: "Division to run (all | finals | div1 | div2 | div3)"
         required: true
         default: "all"
         type: choice
         options:
           - all
+          - finals
           - div1
           - div2
           - div3
       mode:
-        description: "Run mode (full_arena | fetch_only | offline_cached)"
+        description: "Run mode (offline_cached = 0 credits <60s | full_arena | gold_15m_lab | fetch_only)"
         required: true
-        default: "full_arena"
+        default: "offline_cached"
         type: choice
         options:
-          - full_arena
-          - fetch_only
           - offline_cached
+          - full_arena
+          - gold_15m_lab
+          - fetch_only
       risk_pct:
         description: "Risk per trade decimal (0.005 = 0.5% Playbook std, 0.01 = 1.0% post-lock A+)"
         required: true
@@ -49,7 +51,7 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Restore Twelve Data 1H Parquet Cache
+      - name: Restore Twelve Data Parquet Cache (Reuses Round 1 348,960 1H Bars)
         uses: actions/cache@v4
         with:
           path: data_cache
@@ -58,7 +60,7 @@ jobs:
             td-1h-cache-v2-
             td-1h-cache-
 
-      - name: Execute Legendary 1H Quant Arena v2 (Option A + Playbook Guardrails)
+      - name: Execute Legendary Quant Arena v2.1 (Round 2 Finals + Upgraded FRVP)
         env:
           TWELVEDATA_API_KEY: ${{ secrets.TWELVEDATA_API_KEY }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
@@ -68,10 +70,10 @@ jobs:
           ARENA_RISK_PCT: ${{ github.event.inputs.risk_pct }}
         run: python arena_runner.py
 
-      - name: Upload Separate Monthly Return & Expectancy Reports
+      - name: Upload Separate Monthly Return, Expectancy & Finals Reports
         uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: legendary-arena-v2-reports-${{ github.run_number }}
+          name: legendary-arena-v21-reports-${{ github.run_number }}
           path: reports/
           retention-days: 90
