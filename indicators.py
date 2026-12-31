@@ -1,11 +1,13 @@
 """
-Zero-Look-Ahead 1H + Causal HTF (4H) + 24h/5d FRVP + Pure SMC + DST-Aware Session Engine.
+Zero-Look-Ahead 1H/15m + Causal HTF (4H) + Fixed Prior-Day UTC FRVP + 5d FRVP + Pure SMC + DST Session Engine (v2.1)
 STRICT CAUSALITY GUARANTEE:
-  - Every indicator at index `i` uses ONLY data from bars `<= i`.
-  - 4H bars use label='right', closed='left' so bar `i` ONLY reads the LAST CLOSED 4H candle.
-  - Swing pivots are confirmed strictly AFTER `right` bars have closed (no repainting).
-  - Volume mode is computed causally per bar (rolling 20-bar window) with True-Range Activity Proxy.
-  - Computes exact America/New_York & Europe/London DST-aware session flags for Playbook rules.
+ - Every indicator at index `i` uses ONLY data from bars `<= i`.
+ - Fixed Prior-Day UTC FRVP (`day_vah`, `day_val`, `day_poc`) is computed strictly from
+   the COMPLETED prior UTC trading day (`D-1`) and stays locked horizontally across all of day `D`.
+ - Day-before-yesterday (`prev2_day_vah`, `prev2_day_val`) enables the Balanced Value / Migration Veto
+   so Gold FRVP Traps NEVER fade runaway imbalanced trend days.
+ - 4H bars use label='right', closed='left' so bar `i` ONLY reads the LAST CLOSED 4H candle.
+ - Swing pivots are confirmed strictly AFTER `right` bars have closed (no repainting).
 """
 
 from __future__ import annotations
@@ -64,10 +66,7 @@ def _rsi(close: np.ndarray, period: int = 14) -> np.ndarray:
 def _causal_swings(
     high: np.ndarray, low: np.ndarray, left: int = 5, right: int = 3
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """
-    Causal swing highs/lows: pivot at bar `p = i - right` is ONLY known at bar `i`.
-    Zero repainting.
-    """
+    """Causal swing highs/lows: pivot at bar `p = i - right` is ONLY known at bar `i`."""
     n = len(high)
     last_sh = np.full(n, np.nan, dtype=np.float64)
     last_sl = np.full(n, np.nan, dtype=np.float64)
@@ -97,6 +96,114 @@ def _causal_swings(
     return last_sh, last_sl, prev_sh, prev_sl
 
 
+def _compute_va_slice(
+    w_tp: np.ndarray, w_hi: np.ndarray, w_lo: np.ndarray, w_close: np.ndarray, w_wt: np.ndarray, n_bins: int = 24
+) -> tuple[float, float, float]:
+    """Compute (POC, VAH, VAL) for a completed historical slice of bars."""
+    lo = float(np.min(w_lo))
+    hi = float(np.max(w_hi))
+    if hi - lo <= 1e-12 or np.sum(w_wt) <= 0:
+        return float(w_close[-1]), hi, lo
+    hist, edges = np.histogram(w_tp, bins=n_bins, range=(lo, hi), weights=w_wt)
+    centers = 0.5 * (edges[:-1] + edges[1:])
+    poc_idx = int(np.argmax(hist))
+    poc_val = float(centers[poc_idx])
+
+    total_w = float(np.sum(hist))
+    target_w = 0.70 * total_w
+    cum_w = float(hist[poc_idx])
+    lo_idx = poc_idx
+    hi_idx = poc_idx
+    while cum_w < target_w and (lo_idx > 0 or hi_idx < n_bins - 1):
+        left_w = hist[lo_idx - 1] if lo_idx > 0 else -1.0
+        right_w = hist[hi_idx + 1] if hi_idx < n_bins - 1 else -1.0
+        if right_w >= left_w and hi_idx < n_bins - 1:
+            hi_idx += 1
+            cum_w += float(hist[hi_idx])
+        elif lo_idx > 0:
+            lo_idx -= 1
+            cum_w += float(hist[lo_idx])
+        else:
+            break
+    return poc_val, float(edges[hi_idx + 1]), float(edges[lo_idx])
+
+
+def _fixed_prior_day_frvp(
+    df: pd.DataFrame, weight: np.ndarray, n_bins: int = 24
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """
+    STRICTLY CAUSAL Fixed Prior-Day UTC Session FRVP (v2.1 Upgrade for Playbook Strategy 2):
+    - On trading day D, returns the FIXED horizontal (POC, VAH, VAL) of completed day D-1
+      plus (prev2_vah, prev2_val) of day D-2 and a causal Value Migration flag:
+        +1 = Bullish Imbalance (D-1 VAL > D-2 VAH — value shifted cleanly up -> DO NOT short VAH!)
+        -1 = Bearish Imbalance (D-1 VAH < D-2 VAL — value shifted cleanly down -> DO NOT buy VAL!)
+         0 = Overlapping / Balanced Value (ideal for FRVP Trap fades!)
+    """
+    n = len(df)
+    day_poc = np.full(n, np.nan, dtype=np.float64)
+    day_vah = np.full(n, np.nan, dtype=np.float64)
+    day_val = np.full(n, np.nan, dtype=np.float64)
+    prev2_vah = np.full(n, np.nan, dtype=np.float64)
+    prev2_val = np.full(n, np.nan, dtype=np.float64)
+    va_migration = np.zeros(n, dtype=np.int8)
+
+    if n == 0:
+        return day_poc, day_vah, day_val, prev2_vah, prev2_val, va_migration
+
+    dates = df.index.date
+    high = df["high"].to_numpy(dtype=np.float64)
+    low = df["low"].to_numpy(dtype=np.float64)
+    close = df["close"].to_numpy(dtype=np.float64)
+    typical = (high + low + close) / 3.0
+
+    # Track prior completed day's slice indices causally
+    cur_date = dates[0]
+    day_start = 0
+
+    d1_poc = np.nan
+    d1_vah = np.nan
+    d1_val = np.nan
+    d2_vah = np.nan
+    d2_val = np.nan
+    mig_flag = 0
+
+    for i in range(n):
+        d = dates[i]
+        if d != cur_date:
+            # Previous day [day_start : i] just completed strictly before bar i!
+            if i - day_start >= 4:
+                p_poc, p_vah, p_val = _compute_va_slice(
+                    typical[day_start:i],
+                    high[day_start:i],
+                    low[day_start:i],
+                    close[day_start:i],
+                    weight[day_start:i],
+                    n_bins=n_bins,
+                )
+                d2_vah = d1_vah
+                d2_val = d1_val
+                d1_poc = p_poc
+                d1_vah = p_vah
+                d1_val = p_val
+                if np.isfinite(d1_val) and np.isfinite(d2_vah) and d1_val > d2_vah:
+                    mig_flag = 1   # Strong upward value shift
+                elif np.isfinite(d1_vah) and np.isfinite(d2_val) and d1_vah < d2_val:
+                    mig_flag = -1  # Strong downward value shift
+                else:
+                    mig_flag = 0   # Balanced / overlapping value
+            cur_date = d
+            day_start = i
+
+        day_poc[i] = d1_poc
+        day_vah[i] = d1_vah
+        day_val[i] = d1_val
+        prev2_vah[i] = d2_vah
+        prev2_val[i] = d2_val
+        va_migration[i] = mig_flag
+
+    return day_poc, day_vah, day_val, prev2_vah, prev2_val, va_migration
+
+
 def _rolling_frvp(
     high: np.ndarray,
     low: np.ndarray,
@@ -107,11 +214,7 @@ def _rolling_frvp(
     step: int = 4,
     shift_one: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """
-    Causal rolling Fixed-Range Volume Profile.
-    If `shift_one=True`, computes strictly from PRIOR completed bars `[i-window : i]`
-    (ideal for Playbook Strategy 2: prior 24h session VAH/VAL extended right!).
-    """
+    """Causal rolling Fixed-Range Volume Profile."""
     n = len(close)
     poc = np.full(n, np.nan, dtype=np.float64)
     vah = np.full(n, np.nan, dtype=np.float64)
@@ -127,38 +230,14 @@ def _rolling_frvp(
         if (i - start_i) % step == 0:
             s_idx = i - window if shift_one else (i - window + 1)
             e_idx = i if shift_one else (i + 1)
-            w_tp = typical[s_idx:e_idx]
-            w_wt = weight[s_idx:e_idx]
-            lo = float(np.min(low[s_idx:e_idx]))
-            hi = float(np.max(high[s_idx:e_idx]))
-            if hi - lo <= 1e-12 or np.sum(w_wt) <= 0:
-                last_poc = close[e_idx - 1]
-                last_vah = hi
-                last_val = lo
-            else:
-                hist, edges = np.histogram(w_tp, bins=n_bins, range=(lo, hi), weights=w_wt)
-                centers = 0.5 * (edges[:-1] + edges[1:])
-                poc_idx = int(np.argmax(hist))
-                last_poc = float(centers[poc_idx])
-
-                total_w = float(np.sum(hist))
-                target_w = 0.70 * total_w
-                cum_w = float(hist[poc_idx])
-                lo_idx = poc_idx
-                hi_idx = poc_idx
-                while cum_w < target_w and (lo_idx > 0 or hi_idx < n_bins - 1):
-                    left_w = hist[lo_idx - 1] if lo_idx > 0 else -1.0
-                    right_w = hist[hi_idx + 1] if hi_idx < n_bins - 1 else -1.0
-                    if right_w >= left_w and hi_idx < n_bins - 1:
-                        hi_idx += 1
-                        cum_w += float(hist[hi_idx])
-                    elif lo_idx > 0:
-                        lo_idx -= 1
-                        cum_w += float(hist[lo_idx])
-                    else:
-                        break
-                last_val = float(edges[lo_idx])
-                last_vah = float(edges[hi_idx + 1])
+            last_poc, last_vah, last_val = _compute_va_slice(
+                typical[s_idx:e_idx],
+                high[s_idx:e_idx],
+                low[s_idx:e_idx],
+                close[s_idx:e_idx],
+                weight[s_idx:e_idx],
+                n_bins=n_bins,
+            )
 
         poc[i] = last_poc
         vah[i] = last_vah
@@ -168,10 +247,7 @@ def _rolling_frvp(
 
 
 def _asian_session_levels(df: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
-    """
-    Causal Asian Range (00:00–06:59 UTC):
-    At hour >= 7 UTC on day D, returns COMPLETED Asian High & Low of day D.
-    """
+    """Causal Asian Range (00:00–06:59 UTC): returns COMPLETED Asian High & Low from 07:00 UTC onward."""
     n = len(df)
     asia_hi = np.full(n, np.nan, dtype=np.float64)
     asia_lo = np.full(n, np.nan, dtype=np.float64)
@@ -249,7 +325,7 @@ def _prior_day_levels(df: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
 
 def compute_features(df: pd.DataFrame) -> pd.DataFrame:
     """
-    Compute full causal 1H + 4H + Pure SMC + 24h/5d FRVP + DST Session feature frame.
+    Compute full causal 1H/15m + 4H + Pure SMC + Fixed Prior-Day FRVP + 5d FRVP + DST Session features.
     Zero look-ahead guaranteed across every column.
     """
     if df is None or df.empty:
@@ -262,7 +338,7 @@ def compute_features(df: pd.DataFrame) -> pd.DataFrame:
     c = feat["close"].to_numpy(dtype=np.float64)
     v = feat["volume"].to_numpy(dtype=np.float64)
 
-    # 1H Moving Averages & Volatility
+    # Moving Averages & Volatility
     ema13 = _ema(c, 13)
     ema34 = _ema(c, 34)
     ema55 = _ema(c, 55)
@@ -336,7 +412,6 @@ def compute_features(df: pd.DataFrame) -> pd.DataFrame:
     feat["squeeze_mom"] = c - 0.5 * (mid_dc + sma20)
 
     # Causal HTF (4H) Resampling — Strictly CLOSED 4H bars only!
-    # Also computes PURE 4H Market Structure Bias (for SMC without EMA!) separate from 4H EMA Bias!
     htf = (
         feat[["open", "high", "low", "close"]]
         .resample("4h", label="right", closed="left")
@@ -347,7 +422,6 @@ def compute_features(df: pd.DataFrame) -> pd.DataFrame:
         htf_c = htf["close"].to_numpy(dtype=np.float64)
         htf_h = htf["high"].to_numpy(dtype=np.float64)
         htf_l = htf["low"].to_numpy(dtype=np.float64)
-        # 4H EMA bias (strictly for Division 1 EMA/Trend strategies)
         htf["htf_ema13"] = _ema(htf_c, 13)
         htf["htf_ema55"] = _ema(htf_c, 55)
         htf["htf_adx14"] = _adx(htf_h, htf_l, htf_c, 14)
@@ -376,7 +450,6 @@ def compute_features(df: pd.DataFrame) -> pd.DataFrame:
                 0,
             ),
         )
-        # External 4H Swing Range (strictly for Playbook Strategy 1 SMC External-Swing Fib!)
         htf["htf_ext_hi"] = h_ext_hi
         htf["htf_ext_lo"] = h_ext_lo
 
@@ -398,10 +471,9 @@ def compute_features(df: pd.DataFrame) -> pd.DataFrame:
         feat["htf_ext_hi"] = pd.Series(h).rolling(40, min_periods=10).max().to_numpy(dtype=np.float64)
         feat["htf_ext_lo"] = pd.Series(l).rolling(40, min_periods=10).min().to_numpy(dtype=np.float64)
 
-    # Backwards-compat alias for trend bias
     feat["htf_bias"] = feat["htf_ema_bias"]
 
-    # Causal 1H Swing Structure + PDH/PDL (Pure SMC / ICT)
+    # Causal Swing Structure + PDH/PDL (Pure SMC / ICT)
     sh, sl, prev_sh, prev_sl = _causal_swings(h, l, left=5, right=3)
     feat["swing_hi"] = sh
     feat["swing_lo"] = sl
@@ -444,7 +516,16 @@ def compute_features(df: pd.DataFrame) -> pd.DataFrame:
     feat["fvg_bear_hi"] = pd.Series(fvg_bear_hi).ffill(limit=16).to_numpy()
     feat["fvg_bear_lo"] = pd.Series(fvg_bear_lo).ffill(limit=16).to_numpy()
 
-    # Rolling 24-Hour Prior Session FRVP (Exact Playbook Strategy 2: VAH/VAL extended right)
+    # NEW v2.1: Causal Fixed Prior-Day UTC FRVP (00:00-23:59 UTC locked horizontally!)
+    day_poc, day_vah, day_val, prev2_vah, prev2_val, va_mig = _fixed_prior_day_frvp(feat, frvp_weight, n_bins=24)
+    feat["day_frvp_poc"] = day_poc
+    feat["day_frvp_vah"] = day_vah
+    feat["day_frvp_val"] = day_val
+    feat["prev2_day_vah"] = prev2_vah
+    feat["prev2_day_val"] = prev2_val
+    feat["day_va_migration"] = va_mig
+
+    # Rolling 24-Bar FRVP (legacy baseline for comparison + 5d FRVP migration)
     poc24, vah24, val24 = _rolling_frvp(h, l, c, frvp_weight, window=24, n_bins=20, step=1, shift_one=True)
     feat["frvp24_poc"] = poc24
     feat["frvp24_vah"] = vah24

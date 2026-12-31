@@ -1,24 +1,27 @@
 """
-Demon-Vanitas-Quant-Arena (v2) — 3 PURE Divisions x 4 Contenders (12 Strategies)
+Demon-Vanitas-Quant-Arena (v2.1) — 3 PURE Divisions (13 Contenders) + Pair-Gated Finals Support
 STRICT PLAYBOOK PURITY COMPLIANCE — ZERO HYBRID MIXING:
 
 Division 1 (div1) — Pure Trend & EMA 13/55 Fast Swing (Strategy 3 Family — Zero SMC/FRVP/Fib)
-  1. D1_Playbook_S3_EMA13_55_2Step     (Exact Playbook S3: 2-step 55 EMA break->low-vol retest->Vol>=20MA + 13 EMA trail)
-  2. D1_EMA13_55_Pullback_Pro          (4H+1H EMA 13/55 pullback rejection, angled 55 EMA, Vol>=20MA, 50% @ 2R + trail)
-  3. D1_Donchian_ATR_Runner            (Pure 20-bar Donchian Open-Sky Runner, 4H EMA aligned, Vol>=20MA)
-  4. D1_London_NY_AsianRange_Break     (Pure London-NY Asian Range Breakout, 4H EMA aligned, Vol>=20MA)
+  1. D1_Playbook_S3_EMA13_55_2Step
+  2. D1_EMA13_55_Pullback_Pro
+  3. D1_Donchian_ATR_Runner
+  4. D1_London_NY_AsianRange_Break
 
 Division 2 (div2) — Pure Core SMC & ICT Liquidity (Strategy 1 Family — Zero EMA/FRVP!)
-  5. D2_Playbook_S1_Core_SMC_OTE       (Exact Playbook S1: Pure 4H SMC + Sweep + 1H CHoCH + 1 External 4H Fib OTE + Vol>=20MA)
-  6. D2_ICT_Sweep_MSS_FVG              (Pure Liquidity Sweep + 1H FVG Mitigation — Zero EMA)
-  7. D2_SMC_Inducement_OB_Pure         (Pure Swing Low/High IDM Sweep + Displacement — Zero EMA!)
-  8. D2_ICT_Killzone_Judas             (Pure London/NY Killzone Asian Sweep Reclaim — Zero EMA)
+  5. D2_Playbook_S1_Core_SMC_OTE
+  6. D2_ICT_Sweep_MSS_FVG
+  7. D2_SMC_Inducement_OB_Pure
+  8. D2_ICT_Killzone_Judas
 
 Division 3 (div3) — Pure FRVP & Pure Volatility (Strategy 2 Family — Zero EMA/SMC/Fib!)
-  9. D3_Playbook_S2_Gold_FRVP_Trap     (Exact Playbook S2: GOLD ONLY, 24h VAH/VAL fakeout, LDN/NY only, SL<=$5, Fixed 1:2R TP!)
- 10. D3_FRVP_ValueArea_Breakout_Pure   (Pure 5-Day VAH/VAL Imbalance Breakout + Vol>=20MA — Zero EMA/SMC/Fib)
- 11. D3_FRVP_POC_Rejection_Pure        (Pure 5-Day POC Rejection + Vol>=20MA — Zero EMA/SMC/Fib)
- 12. D3_BB_ATR_Volatility_Squeeze      (Pure BB/KC Volatility Compression Release + Vol>=20MA — Zero EMA/SMC/FRVP)
+  9. D3_Playbook_S2_Gold_FRVP_v21_Limit5   (UPGRADED S2: Fixed Prior-Day UTC VA + Limit Retest @ VAH/VAL
+                                            + Stop-Hunt Buffer + Balanced Value & Acceptance Veto
+                                            + Room-to-Run >= 2.2x SL + Vol >= 1.25 + Hard SL <= $5.00 + Fixed 1:2R)
+ 10. D3_Gold_FRVP_Trap_v21_LimitATR        (Same 5 Pure-FRVP Upgrades scaled for 1H ATR candles, SL <= $18.00)
+ 11. D3_FRVP_ValueArea_Breakout_Pure
+ 12. D3_FRVP_POC_Rejection_Pure
+ 13. D3_BB_ATR_Volatility_Squeeze
 """
 
 from __future__ import annotations
@@ -35,15 +38,18 @@ import arena_config as cfg
 @dataclass
 class StrategyMeta:
     name: str
-    division: str                           # div1 | div2 | div3
+    division: str             # div1 | div2 | div3
     archetype: str
-    playbook_family: str                    # S1_SMC | S2_GOLD_FRVP | S3_EMA_TREND | PURE_VOL
-    exit_mode: str                          # dual_50_2r_trail | open_sky_ema13_trail | open_sky_trail | fixed_rr
-    tp_r: float                             # Hard TP R-multiple (or runner cap)
-    trail_atr_mult: float                   # Trailing stop ATR multiplier
-    allowed_pairs: Optional[Tuple[str, ...]] = None  # None = all pairs; ("XAU/USD",) for S2 Gold Trap
-    max_sl_price: Optional[float] = None    # e.g., $5.00 hard SL cap for Playbook Strategy 2 Gold
-    require_ldn_ny: bool = False            # True for Strategy 2 Gold FRVP Trap
+    playbook_family: str      # S1_SMC | S2_GOLD_FRVP | S3_EMA_TREND | PURE_VOL
+    exit_mode: str            # dual_50_2r_trail | open_sky_ema13_trail | open_sky_trail | fixed_rr
+    tp_r: float               # Hard TP R-multiple (or runner cap)
+    trail_atr_mult: float     # Trailing stop ATR multiplier
+    allowed_pairs: Optional[Tuple[str, ...]] = None
+    max_sl_price: Optional[float] = None
+    min_sl_price: Optional[float] = None
+    require_ldn_ny: bool = False
+    entry_mode: str = "next_open"      # next_open | limit_retest
+    limit_expiry_bars: int = 3         # Max bars to wait for VAH/VAL retest limit fill
     fn: Callable[[pd.DataFrame], Dict[str, np.ndarray]] = lambda df: _empty_signals(len(df))
 
 
@@ -59,6 +65,8 @@ def _empty_signals(n: int) -> Dict[str, np.ndarray]:
     return {
         "side": np.zeros(n, dtype=np.int8),
         "sl_dist": np.zeros(n, dtype=np.float64),
+        "limit_px": np.full(n, np.nan, dtype=np.float64),
+        "stop_px": np.full(n, np.nan, dtype=np.float64),
     }
 
 
@@ -81,15 +89,7 @@ def _candle_parts(df: pd.DataFrame):
 # ==============================================================================
 
 def strat_d1_playbook_s3_ema13_55_2step(df: pd.DataFrame) -> Dict[str, np.ndarray]:
-    """
-    EXACT PLAYBOOK STRATEGY 3 (13/55 EMA 1H Fast Swing — Booming Bulls 2-Step Rule):
-      - 4H EMA directional bias + visibly angled 55 EMA (auto NO TRADE in flat chop)
-      - Step 1: Ignore 1st 1H close beyond 55 EMA (arms setup state)
-      - Step 2: Low-volume (< 20 MA) retest touching 55 EMA zone WITHOUT closing on opposite side
-                (opposite close resets state!), followed by a closed strong-bodied 1H rejection/engulfing
-                candle (no tiny dojis) with Vol >= 20 MA.
-      - 24/5 session-agnostic (NY rollover blocked by engine); SL beyond 55 EMA + retest wick.
-    """
+    """EXACT PLAYBOOK STRATEGY 3 (13/55 EMA 1H Fast Swing — Booming Bulls 2-Step Rule)."""
     n = len(df)
     sig = _empty_signals(n)
     if n < 210:
@@ -106,8 +106,6 @@ def strat_d1_playbook_s3_ema13_55_2step(df: pd.DataFrame) -> Dict[str, np.ndarra
     sides = np.zeros(n, dtype=np.int8)
     sls = np.zeros(n, dtype=np.float64)
 
-    # Causal state machine for exact 2-step rule:
-    # long_state: 0=idle, 1=first_break_ignored(armed), 2=low_vol_retest_seen
     long_state = 0
     short_state = 0
     retest_lo = np.inf
@@ -118,17 +116,14 @@ def strat_d1_playbook_s3_ema13_55_2step(df: pd.DataFrame) -> Dict[str, np.ndarra
         # --- LONG SIDE ---
         if htf_bias[i] == 1 and ema13[i] > ema55[i] and slope[i] >= 0.20:
             if c[i] < ema55[i]:
-                # Opposite close resets setup completely
                 long_state = 0
                 retest_lo = np.inf
                 bars_since_retest = 999
             else:
                 if long_state == 0:
-                    # Step 1: 1H close beyond 55 EMA -> arm (ignore 1st break!)
                     if c[i - 1] <= ema55[i - 1] or l[i] <= ema55[i] + 0.5 * atr[i]:
                         long_state = 1
                 elif long_state == 1:
-                    # Step 2a: Low-vol (< 20 MA) pullback to 55 EMA zone without opposite close
                     if l[i] <= ema55[i] + 0.45 * atr[i] and c[i] >= ema55[i] and vr[i] < 1.0:
                         long_state = 2
                         retest_lo = l[i]
@@ -137,13 +132,12 @@ def strat_d1_playbook_s3_ema13_55_2step(df: pd.DataFrame) -> Dict[str, np.ndarra
                     bars_since_retest += 1
                     if l[i] <= ema55[i] + 0.45 * atr[i]:
                         retest_lo = min(retest_lo, l[i])
-                    # Step 2b: Strong-bodied 1H rejection/engulfing close (no tiny dojis) + Vol >= 20 MA
                     strong_bull = bull[i] and (body[i] / rng[i] >= 0.40) and (body[i] >= 0.35 * atr[i])
                     if strong_bull and c[i] > ema13[i] and vr[i] >= 1.0 and bars_since_retest <= 6:
                         sides[i] = 1
                         anchor_sl = min(retest_lo, ema55[i]) - 0.30 * atr[i]
                         sls[i] = max(c[i] - anchor_sl, 1.2 * atr[i])
-                        long_state = 1  # Reset to armed after entry
+                        long_state = 1
                         retest_lo = np.inf
                         bars_since_retest = 999
                     elif bars_since_retest > 6:
@@ -194,10 +188,7 @@ def strat_d1_playbook_s3_ema13_55_2step(df: pd.DataFrame) -> Dict[str, np.ndarra
 
 
 def strat_d1_ema13_55_pullback_pro(df: pd.DataFrame) -> Dict[str, np.ndarray]:
-    """
-    Pure 4H+1H EMA 13/55 Dynamic Pullback Continuation (angled 55 EMA + Vol >= 20 MA).
-    Zero SMC, zero FRVP, zero Fib retracements.
-    """
+    """Pure 4H+1H EMA 13/55 Dynamic Pullback Continuation."""
     n = len(df)
     sig = _empty_signals(n)
     if n < 210:
@@ -248,9 +239,7 @@ def strat_d1_ema13_55_pullback_pro(df: pd.DataFrame) -> Dict[str, np.ndarray]:
 
 
 def strat_d1_donchian_atr_runner(df: pd.DataFrame) -> Dict[str, np.ndarray]:
-    """
-    Pure Open-Sky Trend Breakout: 4H EMA aligned + angled 55 EMA + 20-bar Donchian Break + Vol >= 1.15.
-    """
+    """Pure Open-Sky Trend Breakout: 4H EMA aligned + angled 55 EMA + 20-bar Donchian Break."""
     n = len(df)
     sig = _empty_signals(n)
     if n < 210:
@@ -298,9 +287,7 @@ def strat_d1_donchian_atr_runner(df: pd.DataFrame) -> Dict[str, np.ndarray]:
 
 
 def strat_d1_london_ny_asian_break(df: pd.DataFrame) -> Dict[str, np.ndarray]:
-    """
-    Pure London+NY Session Asian Range Breakout aligned with 4H EMA bias + Vol >= 20 MA.
-    """
+    """Pure London+NY Session Asian Range Breakout aligned with 4H EMA bias + Vol >= 20 MA."""
     n = len(df)
     sig = _empty_signals(n)
     if n < 210:
@@ -355,14 +342,7 @@ def strat_d1_london_ny_asian_break(df: pd.DataFrame) -> Dict[str, np.ndarray]:
 # ==============================================================================
 
 def strat_d2_playbook_s1_core_smc_ote(df: pd.DataFrame) -> Dict[str, np.ndarray]:
-    """
-    EXACT PLAYBOOK STRATEGY 1 (Core SMC + 1 External 4H Swing Fib Location Filter):
-      - Pure 4H swing structure bias (ZERO EMA!)
-      - Real liquidity sweep of PDH/PDL or causal 1H swing extreme within last 6 bars
-      - Price positioned inside External 4H Discount (<= 0.50, OTE 0.214–0.382) or Premium (>= 0.50)
-      - Closed 1H CHoCH / strong displacement candle back inside range + Vol >= 20 MA.
-      - Never uses Fib as standalone trigger; strictly requires sweep + closed confirmation.
-    """
+    """EXACT PLAYBOOK STRATEGY 1 (Core SMC + 1 External 4H Swing Fib Location Filter)."""
     n = len(df)
     sig = _empty_signals(n)
     if n < 210:
@@ -378,7 +358,6 @@ def strat_d2_playbook_s1_core_smc_ote(df: pd.DataFrame) -> Dict[str, np.ndarray]
     atr = df["atr14"].to_numpy()
     vr = df["vol_ratio"].to_numpy()
 
-    # Liquidity Sweep of PDL or causal 1H Swing Low (reclaiming inside)
     sweep_lo_bar = (
         (np.isfinite(pdl) & (l < pdl) & (c > pdl))
         | (np.isfinite(sw_lo) & (l < sw_lo) & (c > sw_lo))
@@ -390,11 +369,9 @@ def strat_d2_playbook_s1_core_smc_ote(df: pd.DataFrame) -> Dict[str, np.ndarray]
     recent_swp_lo = pd.Series(sweep_lo_bar.astype(int)).rolling(6, min_periods=1).max().to_numpy() > 0
     recent_swp_hi = pd.Series(sweep_hi_bar.astype(int)).rolling(6, min_periods=1).max().to_numpy() > 0
 
-    # 1H CHoCH: closed close breaks prior 3-bar swing micro-high / micro-low
     micro_hi3 = pd.Series(h).rolling(3, min_periods=3).max().shift(1).to_numpy()
     micro_lo3 = pd.Series(l).rolling(3, min_periods=3).min().shift(1).to_numpy()
 
-    # External 4H Discount (<= 0.50) / Premium (>= 0.50) location filter (Playbook Fib rule)
     in_discount = np.isfinite(rpos) & (rpos <= 0.50) & (rpos >= 0.05)
     in_premium = np.isfinite(rpos) & (rpos >= 0.50) & (rpos <= 0.95)
 
@@ -417,7 +394,6 @@ def strat_d2_playbook_s1_core_smc_ote(df: pd.DataFrame) -> Dict[str, np.ndarray]
         & (vr >= 1.0)
     )
 
-    # SL strictly beyond sweep extreme + spread buffer
     recent_lo6 = pd.Series(l).rolling(6, min_periods=1).min().to_numpy()
     recent_hi6 = pd.Series(h).rolling(6, min_periods=1).max().to_numpy()
     sl_long = np.clip(c - (recent_lo6 - 0.25 * atr), 1.0 * atr, 3.0 * atr)
@@ -429,10 +405,7 @@ def strat_d2_playbook_s1_core_smc_ote(df: pd.DataFrame) -> Dict[str, np.ndarray]
 
 
 def strat_d2_ict_sweep_mss_fvg(df: pd.DataFrame) -> Dict[str, np.ndarray]:
-    """
-    Pure ICT Liquidity Sweep + 1H FVG Mitigation Sniper (Zero EMA!).
-    Uses pure 4H SMC structure bias + 10-bar liquidity sweep + active FVG tap + Vol >= 20 MA.
-    """
+    """Pure ICT Liquidity Sweep + 1H FVG Mitigation Sniper (Zero EMA!)."""
     n = len(df)
     sig = _empty_signals(n)
     if n < 210:
@@ -484,10 +457,7 @@ def strat_d2_ict_sweep_mss_fvg(df: pd.DataFrame) -> Dict[str, np.ndarray]:
 
 
 def strat_d2_smc_inducement_ob_pure(df: pd.DataFrame) -> Dict[str, np.ndarray]:
-    """
-    Pure SMC Inducement (IDM) Sweep Trap — ZERO EMA!
-      - Pure 4H SMC structure bias + 1H causal swing sweep + displacement close back inside + Vol >= 1.05.
-    """
+    """Pure SMC Inducement (IDM) Sweep Trap — ZERO EMA!"""
     n = len(df)
     sig = _empty_signals(n)
     if n < 210:
@@ -533,10 +503,7 @@ def strat_d2_smc_inducement_ob_pure(df: pd.DataFrame) -> Dict[str, np.ndarray]:
 
 
 def strat_d2_ict_killzone_judas(df: pd.DataFrame) -> Dict[str, np.ndarray]:
-    """
-    Pure ICT London/NY Killzone Judas Swing Fakeout (Zero EMA!).
-    Raids Asian Low/High during London+NY liquidity window and snaps back inside with Vol >= 20 MA.
-    """
+    """Pure ICT London/NY Killzone Judas Swing Fakeout (Zero EMA!)."""
     n = len(df)
     sig = _empty_signals(n)
     if n < 210:
@@ -585,16 +552,101 @@ def strat_d2_ict_killzone_judas(df: pd.DataFrame) -> Dict[str, np.ndarray]:
 # DIVISION 3: PURE FRVP & PURE VOLATILITY (ZERO EMA / ZERO SMC / ZERO FIB!)
 # ==============================================================================
 
-def strat_d3_playbook_s2_gold_frvp_trap(df: pd.DataFrame) -> Dict[str, np.ndarray]:
+def _gold_frvp_trap_v21_core(
+    df: pd.DataFrame, max_sl_usd: float, cushion_min: float = 1.25, cushion_atr_mult: float = 0.30
+) -> Dict[str, np.ndarray]:
     """
-    EXACT PLAYBOOK STRATEGY 2 (Gold FRVP Trap — XAU/USD ONLY):
-      - Zero EMA, zero SMC, zero Fib overlays!
-      - Prior 24h session VAH/VAL extended right (POC hidden / ignored).
-      - Strictly London + NY Liquidity Window (8:00 AM London – 1:30 PM NY).
-      - Sell decisive fakeout wick above 24h VAH closing back inside; Buy below 24h VAL closing inside.
-      - Hard SL <= $5.00 beyond fakeout wick + spread (enforced by engine!).
-      - Always Fixed TP (1:2R) — never trailed!
+    UPGRADED PLAYBOOK STRATEGY 2 (Gold FRVP Trap v2.1 — 100% Pure FRVP, Zero EMA/SMC/Fib):
+    1. Fixed Prior-Day UTC Session VAH/VAL (`day_frvp_vah`, `day_frvp_val`) locked horizontally.
+    2. Balanced Value / Migration Veto: never short VAH when value migrated cleanly up (+1);
+       never buy VAL when value migrated cleanly down (-1).
+    3. Acceptance Veto: cancel trap if 2 consecutive prior bars closed outside that VAH/VAL edge.
+    4. Absorption Volume Spike: confirmation candle must print Vol >= 1.25x 20 MA.
+    5. Limit Retest Entry at VAH/VAL + Generous Stop-Hunt Cushion beyond sweep wick.
+    6. Room-to-Run Inside Value Area: (VAH - VAL) >= 2.2 * sl_dist so Fixed 1:2R TP lands inside VA.
     """
+    n = len(df)
+    sig = _empty_signals(n)
+    if n < 210:
+        return sig
+
+    o, h, l, c, rng, body, bull, bear, lw, uw = _candle_parts(df)
+    vah = df["day_frvp_vah"].to_numpy()
+    val = df["day_frvp_val"].to_numpy()
+    mig = df["day_va_migration"].to_numpy()
+    atr = df["atr14"].to_numpy()
+    vr = df["vol_ratio"].to_numpy()
+    in_ldn_ny = df["is_ldn_ny"].to_numpy() == 1
+
+    va_width = vah - val
+    valid_va = np.isfinite(vah) & np.isfinite(val) & (va_width >= 2.2 * cfg.GOLD_S2_MIN_SL_USD)
+
+    # Acceptance Veto: 2 consecutive prior bars closing outside VAH or VAL within last 4 bars
+    out_hi = (np.isfinite(vah) & (c > vah)).astype(np.int8)
+    out_lo = (np.isfinite(val) & (c < val)).astype(np.int8)
+    consec_hi = ((out_hi == 1) & (_shift1(out_hi, 0) == 1)).astype(np.int8)
+    consec_lo = ((out_lo == 1) & (_shift1(out_lo, 0) == 1)).astype(np.int8)
+    # Strictly causal shift(1) so acceptance BEFORE signal bar vetoes fading
+    accepted_above = pd.Series(consec_hi).shift(1).rolling(4, min_periods=1).max().fillna(0).to_numpy() > 0
+    accepted_below = pd.Series(consec_lo).shift(1).rolling(4, min_periods=1).max().fillna(0).to_numpy() > 0
+
+    cushion = np.maximum(cushion_min, cushion_atr_mult * np.nan_to_num(atr, nan=0.0))
+
+    # Limit Entry at VAL (Long) / VAH (Short); SL strictly beyond sweep wick + stop-hunt cushion
+    stop_long = l - cushion
+    stop_short = h + cushion
+    sl_long = val - stop_long
+    sl_short = stop_short - vah
+
+    # Room-to-Run check: VA width >= 2.2x SL so 1:2R TP lands cleanly inside Value Area
+    room_long = (sl_long >= cfg.GOLD_S2_MIN_SL_USD) & (sl_long <= max_sl_usd) & (va_width >= cfg.GOLD_S2_ROOM_TO_RUN_MULT * sl_long)
+    room_short = (sl_short >= cfg.GOLD_S2_MIN_SL_USD) & (sl_short <= max_sl_usd) & (va_width >= cfg.GOLD_S2_ROOM_TO_RUN_MULT * sl_short)
+
+    long_cond = (
+        in_ldn_ny
+        & valid_va
+        & (mig >= 0)             # Balanced or rising value (never catch falling knife when mig == -1)
+        & (~accepted_below)      # Acceptance veto
+        & (l < val)              # Swept below fixed prior-day VAL
+        & (c > val)              # Closed decisively back inside VA
+        & (c < vah)
+        & (lw >= 0.30 * rng)     # Real rejection wick
+        & (vr >= 1.25)           # Absorption volume spike
+        & room_long
+    )
+
+    short_cond = (
+        in_ldn_ny
+        & valid_va
+        & (mig <= 0)             # Balanced or falling value (never fade bull breakout when mig == +1)
+        & (~accepted_above)      # Acceptance veto
+        & (h > vah)              # Swept above fixed prior-day VAH
+        & (c < vah)              # Closed decisively back inside VA
+        & (c > val)
+        & (uw >= 0.30 * rng)     # Real rejection wick
+        & (vr >= 1.25)           # Absorption volume spike
+        & room_short
+    )
+
+    sig["side"] = np.where(long_cond, 1, np.where(short_cond, -1, 0)).astype(np.int8)
+    sig["sl_dist"] = np.where(long_cond, sl_long, np.where(short_cond, sl_short, 0.0))
+    sig["limit_px"] = np.where(long_cond, val, np.where(short_cond, vah, np.nan))
+    sig["stop_px"] = np.where(long_cond, stop_long, np.where(short_cond, stop_short, np.nan))
+    return sig
+
+
+def strat_d3_playbook_s2_gold_frvp_v21_limit5(df: pd.DataFrame) -> Dict[str, np.ndarray]:
+    """Upgraded Playbook Strategy 2 (Hard SL <= $5.00, Limit Retest @ Fixed Prior-Day VAH/VAL, Fixed 1:2R)."""
+    return _gold_frvp_trap_v21_core(df, max_sl_usd=cfg.GOLD_S2_MAX_SL_USD, cushion_min=1.25, cushion_atr_mult=0.25)
+
+
+def strat_d3_gold_frvp_trap_v21_limit_atr(df: pd.DataFrame) -> Dict[str, np.ndarray]:
+    """Upgraded 1H Gold FRVP Trap v2.1 (ATR-scaled SL <= $18.00, Limit Retest @ Fixed Prior-Day VAH/VAL, Fixed 1:2R)."""
+    return _gold_frvp_trap_v21_core(df, max_sl_usd=cfg.GOLD_S2_1H_MAX_SL_USD, cushion_min=1.50, cushion_atr_mult=0.35)
+
+
+def strat_d3_gold_frvp_legacy_close(df: pd.DataFrame) -> Dict[str, np.ndarray]:
+    """Legacy Round-1 Baseline (Market Close + $0.35 cushion + rolling 24h) — used ONLY in 15m Gold Lab showdown."""
     n = len(df)
     sig = _empty_signals(n)
     if n < 210:
@@ -604,30 +656,16 @@ def strat_d3_playbook_s2_gold_frvp_trap(df: pd.DataFrame) -> Dict[str, np.ndarra
     vah = df["frvp24_vah"].to_numpy()
     val = df["frvp24_val"].to_numpy()
     in_ldn_ny = df["is_ldn_ny"].to_numpy() == 1
-
     valid_va = np.isfinite(vah) & np.isfinite(val) & ((vah - val) >= 4.0)
 
-    # Buy fakeout wick below 24h VAL closing back inside VA
     long_cond = (
-        in_ldn_ny
-        & valid_va
-        & (l < val)
-        & (c > val)
-        & (c < vah)
-        & (lw >= 0.30 * rng)
-        & ((c - l) <= cfg.GOLD_S2_MAX_SL_USD - 0.35)
+        in_ldn_ny & valid_va & (l < val) & (c > val) & (c < vah)
+        & (lw >= 0.30 * rng) & ((c - l) <= cfg.GOLD_S2_MAX_SL_USD - 0.35)
     )
-    # Sell fakeout wick above 24h VAH closing back inside VA
     short_cond = (
-        in_ldn_ny
-        & valid_va
-        & (h > vah)
-        & (c < vah)
-        & (c > val)
-        & (uw >= 0.30 * rng)
-        & ((h - c) <= cfg.GOLD_S2_MAX_SL_USD - 0.35)
+        in_ldn_ny & valid_va & (h > vah) & (c < vah) & (c > val)
+        & (uw >= 0.30 * rng) & ((h - c) <= cfg.GOLD_S2_MAX_SL_USD - 0.35)
     )
-
     sl_long = np.maximum(c - l + 0.35, 1.50)
     sl_short = np.maximum(h - c + 0.35, 1.50)
 
@@ -637,10 +675,7 @@ def strat_d3_playbook_s2_gold_frvp_trap(df: pd.DataFrame) -> Dict[str, np.ndarra
 
 
 def strat_d3_frvp_value_area_breakout_pure(df: pd.DataFrame) -> Dict[str, np.ndarray]:
-    """
-    Pure 5-Day FRVP Value Area Breakout — ZERO EMA, ZERO SMC, ZERO Fib!
-    Uses strictly FRVP Value Area migration (VAH/VAL vs prior 24h POC) + breakout close + Vol >= 1.15.
-    """
+    """Pure 5-Day FRVP Value Area Breakout — ZERO EMA, ZERO SMC, ZERO Fib!"""
     n = len(df)
     sig = _empty_signals(n)
     if n < 210:
@@ -656,7 +691,6 @@ def strat_d3_frvp_value_area_breakout_pure(df: pd.DataFrame) -> Dict[str, np.nda
 
     prev_c = _shift1(c, c[0])
 
-    # Pure profile directional migration: 24h POC above/below 5-day POC
     long_cond = (
         np.isfinite(vah)
         & np.isfinite(poc24)
@@ -689,10 +723,7 @@ def strat_d3_frvp_value_area_breakout_pure(df: pd.DataFrame) -> Dict[str, np.nda
 
 
 def strat_d3_frvp_poc_rejection_pure(df: pd.DataFrame) -> Dict[str, np.ndarray]:
-    """
-    Pure 5-Day FRVP Point-of-Control (POC) Rejection — ZERO EMA, ZERO SMC, ZERO Fib!
-    Requires rising/falling POC migration (24h POC vs 5d POC) + rejection off 5d POC + Vol >= 20 MA.
-    """
+    """Pure 5-Day FRVP Point-of-Control (POC) Rejection — ZERO EMA, ZERO SMC, ZERO Fib!"""
     n = len(df)
     sig = _empty_signals(n)
     if n < 210:
@@ -738,10 +769,7 @@ def strat_d3_frvp_poc_rejection_pure(df: pd.DataFrame) -> Dict[str, np.ndarray]:
 
 
 def strat_d3_bb_atr_volatility_squeeze(df: pd.DataFrame) -> Dict[str, np.ndarray]:
-    """
-    Pure Volatility Squeeze Explosion (Bollinger inside Keltner Release) — ZERO EMA/SMC/FRVP!
-    Pure statistical volatility expansion + momentum break + Vol >= 1.15.
-    """
+    """Pure Volatility Squeeze Explosion (Bollinger inside Keltner Release) — ZERO EMA/SMC/FRVP!"""
     n = len(df)
     sig = _empty_signals(n)
     if n < 210:
@@ -785,11 +813,11 @@ def strat_d3_bb_atr_volatility_squeeze(df: pd.DataFrame) -> Dict[str, np.ndarray
 
 
 # ==============================================================================
-# MASTER CONTENDER REGISTRY (12 PURE PLAYBOOK-ALIGNED CONTENDERS)
+# MASTER CONTENDER REGISTRY (13 PURE CONTENDERS + 15M LAB SHOWDOWN PAIR)
 # ==============================================================================
 
 STRATEGY_REGISTRY: List[StrategyMeta] = [
-    # Division 1 — Pure Trend & EMA 13/55 Fast Swing (Strategy 3 Family)
+    # Division 1 — Pure Trend & EMA 13/55 Fast Swing
     StrategyMeta(
         name="D1_Playbook_S3_EMA13_55_2Step",
         division="div1",
@@ -830,7 +858,7 @@ STRATEGY_REGISTRY: List[StrategyMeta] = [
         trail_atr_mult=1.8,
         fn=strat_d1_london_ny_asian_break,
     ),
-    # Division 2 — Pure Core SMC & ICT Liquidity (Strategy 1 Family — Zero EMA!)
+    # Division 2 — Pure Core SMC & ICT Liquidity (Zero EMA!)
     StrategyMeta(
         name="D2_Playbook_S1_Core_SMC_OTE",
         division="div2",
@@ -871,19 +899,38 @@ STRATEGY_REGISTRY: List[StrategyMeta] = [
         trail_atr_mult=1.7,
         fn=strat_d2_ict_killzone_judas,
     ),
-    # Division 3 — Pure FRVP & Pure Volatility (Strategy 2 Family — Zero EMA/SMC/Fib!)
+    # Division 3 — Pure FRVP & Pure Volatility (Zero EMA/SMC/Fib!)
     StrategyMeta(
-        name="D3_Playbook_S2_Gold_FRVP_Trap",
+        name="D3_Playbook_S2_Gold_FRVP_v21_Limit5",
         division="div3",
-        archetype="Playbook S2 (Gold 24h FRVP Trap)",
+        archetype="Upgraded S2 (Gold Limit <=$5)",
         playbook_family="S2_GOLD_FRVP",
         exit_mode="fixed_rr",
         tp_r=2.0,
         trail_atr_mult=0.0,
         allowed_pairs=("XAU/USD",),
         max_sl_price=cfg.GOLD_S2_MAX_SL_USD,
+        min_sl_price=cfg.GOLD_S2_MIN_SL_USD,
         require_ldn_ny=True,
-        fn=strat_d3_playbook_s2_gold_frvp_trap,
+        entry_mode="limit_retest",
+        limit_expiry_bars=3,
+        fn=strat_d3_playbook_s2_gold_frvp_v21_limit5,
+    ),
+    StrategyMeta(
+        name="D3_Gold_FRVP_Trap_v21_LimitATR",
+        division="div3",
+        archetype="Upgraded S2 (Gold 1H Limit ATR)",
+        playbook_family="S2_GOLD_FRVP",
+        exit_mode="fixed_rr",
+        tp_r=2.0,
+        trail_atr_mult=0.0,
+        allowed_pairs=("XAU/USD",),
+        max_sl_price=cfg.GOLD_S2_1H_MAX_SL_USD,
+        min_sl_price=cfg.GOLD_S2_MIN_SL_USD,
+        require_ldn_ny=True,
+        entry_mode="limit_retest",
+        limit_expiry_bars=3,
+        fn=strat_d3_gold_frvp_trap_v21_limit_atr,
     ),
     StrategyMeta(
         name="D3_FRVP_ValueArea_Breakout_Pure",
@@ -917,12 +964,52 @@ STRATEGY_REGISTRY: List[StrategyMeta] = [
     ),
 ]
 
+GOLD_15M_LAB_STRATEGIES: List[StrategyMeta] = [
+    StrategyMeta(
+        name="Gold15m_Legacy_v2_Close_035Buf",
+        division="div3",
+        archetype="Legacy S2 (Close + $0.35 Buf)",
+        playbook_family="S2_GOLD_FRVP",
+        exit_mode="fixed_rr",
+        tp_r=2.0,
+        trail_atr_mult=0.0,
+        allowed_pairs=("XAU/USD",),
+        max_sl_price=cfg.GOLD_S2_MAX_SL_USD,
+        require_ldn_ny=True,
+        entry_mode="next_open",
+        fn=strat_d3_gold_frvp_legacy_close,
+    ),
+    StrategyMeta(
+        name="Gold15m_Upgraded_v21_Limit5",
+        division="div3",
+        archetype="Upgraded S2 (Limit + $1.25 Buf + Vetos)",
+        playbook_family="S2_GOLD_FRVP",
+        exit_mode="fixed_rr",
+        tp_r=2.0,
+        trail_atr_mult=0.0,
+        allowed_pairs=("XAU/USD",),
+        max_sl_price=cfg.GOLD_S2_MAX_SL_USD,
+        min_sl_price=cfg.GOLD_S2_MIN_SL_USD,
+        require_ldn_ny=True,
+        entry_mode="limit_retest",
+        limit_expiry_bars=3,
+        fn=strat_d3_playbook_s2_gold_frvp_v21_limit5,
+    ),
+]
+
 
 def get_strategies(division: str = "all") -> List[StrategyMeta]:
     div = division.strip().lower()
-    if div == "all":
+    if div in ("all", "finals"):
         return list(STRATEGY_REGISTRY)
     matched = [s for s in STRATEGY_REGISTRY if s.division == div]
     if not matched:
-        raise ValueError(f"Unknown division '{division}'. Expected: all | div1 | div2 | div3")
+        raise ValueError(f"Unknown division '{division}'. Expected: all | finals | div1 | div2 | div3")
     return matched
+
+
+def get_strategy_by_name(name: str) -> StrategyMeta:
+    for s in STRATEGY_REGISTRY:
+        if s.name == name:
+            return s
+    raise KeyError(f"Strategy '{name}' not found in STRATEGY_REGISTRY")

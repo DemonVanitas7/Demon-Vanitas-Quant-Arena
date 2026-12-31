@@ -1,20 +1,15 @@
-# Demon-Vanitas-Quant-Arena v2 (Option A + 100% Playbook Compliant)
+# Demon-Vanitas-Quant-Arena v2.1 (Round 2 Finals + Upgraded Pure FRVP)
 
-Isolated 1H quantitative research tournament built to discover your highest-return and highest-expectancy setups **without breaking a single Playbook rule** and without touching live execution repos (Repo 3 & Repo 4 stay frozen).
+Isolated quantitative research tournament built on top of your cached 348,960-bar 1H dataset (**0 Twelve Data credits, <60s runtime** in `offline_cached` mode) while keeping live Repo 3 and Repo 4 frozen for your remaining lock trades.
 
-## Option A + Real Prop-Payout Model
-- **Option A Compounding (`$10,000` baseline @ `0.5%` = `$50` start):** Keeps Year 1 and Year 5 on equal percentage footing so `CMGR %`, `Max DD %`, and `Expectancy R` stay 100% undistorted.
-- **Side-by-Side `$10,000` Prop-Payout Reset Column:** Simulates monthly profit withdrawal back to `$10,000` (shrinking risk below `$50` in drawdown, capping at `$50` after reset) and reports estimated **Monthly Net Payout at 80% Split (`$`)**.
-
-## Strict Playbook Guardrails Enforced
-- **Zero Hybrid Mixing:** Division 1 is pure EMA/Trend (zero SMC/FRVP/Fib); Division 2 is pure Core SMC/ICT + 1 External 4H Fib location filter (zero EMA/FRVP); Division 3 is pure FRVP & Volatility (zero EMA/SMC/Fib).
-- **Exact Playbook Benchmarks Seeded:**
-  - `D1_Playbook_S3_EMA13_55_2Step` (2-step Booming Bulls 1H rule + angled 55 EMA + `Vol >= 20 MA` + `13 EMA` trail past `1:2R`)
-  - `D2_Playbook_S1_Core_SMC_OTE` (Pure 4H SMC + Sweep + closed 1H CHoCH + External 4H Fib Discount/Premium + `Vol >= 20 MA`)
-  - `D3_Playbook_S2_Gold_FRVP_Trap` (**Gold XAU/USD only**, prior 24h VAH/VAL fakeout, London/NY only, **Hard SL `<= $5.00`**, **Fixed `1:2R` TP**)
-- **Risk & Execution Shields:** Uniform `0.5%` risk (`GBP/JPY` capped `<= 0.50%` even in `1.0%` Stress Mode), **Max 2 simultaneous trades (never 3)**, zero correlated cluster stacking until Trade #1 unlocks past `+1.5R`, **Daily `-1.0%` hard stop**, **Weekly `-2.5%` pause**, DST-aware **NY Rollover blackout (`4:45–6:05 PM NY`)**, **Anti-Chase `<= 0.30R`**, **Spread `<= 12%` of SL**, and **Hard `+1.5R` trailing floor**.
-
-## Dual Separate Reports (GitHub Actions Artifact + Telegram)
-1. `reports/monthly_return_report.md` & `.csv` — Goal #1 (Option A `CMGR %`, `$10k` Net80 Prop Payout, 24-month matrix)
-2. `reports/expectancy_report.md` & `.csv` — Goal #2 (Net Expectancy `R`, Expectunity `R/mo`, PF, SQN, IS vs OOS)
-3. `reports/pair_strategy_matrix.csv` & `reports/arena_leaderboard.json` — All-Star Per-Pair Champions
+## What's Upgraded in v2.1
+1. **Round 2 Pair-Gated Pure All-Star Finals (`FINALS_A` – `FINALS_E`):** Evaluates 5 pair-gated pure portfolios built from Round 1's 11 dual-regime (`IS > 0` & `OOS > 0`) prop-safe gems under strict Playbook portfolio guardrails (`Max 2 trades`, zero correlation stacking until `+1.5R`, Daily `-1.0%` / Weekly `-2.5%` circuit breakers, `GBP/JPY <= 0.50%` cap).
+2. **Upgraded Pure Gold FRVP Trap v2.1 (Zero Hybrid Mixing):**
+   - **Fixed Prior-Day UTC Session VAH/VAL** locked horizontally across the entire next day.
+   - **Limit Retest Entry at VAH/VAL** (valid 3 bars; auto-cancels if price runs away `>= 1R` without tagging limit).
+   - **Generous Stop-Hunt Cushion** beyond the sweep wick (`>= $1.25–$1.50`).
+   - **Balanced Value & Acceptance Vetos** (blocks fading runaway value-migration days and 2-bar outside closes).
+   - **Room-to-Run Inside VA** (`(VAH - VAL) >= 2.2 × SL`) + **Absorption Volume** (`Vol >= 1.25× 20 MA`).
+   - Tests both **Hard `<= $5.00` SL** (`D3_Playbook_S2_Gold_FRVP_v21_Limit5`) and **1H ATR-Scaled SL** (`D3_Gold_FRVP_Trap_v21_LimitATR`).
+3. **Optional 15-Minute Gold FRVP Lab (`mode = gold_15m_lab`):** Pulls real `15min` XAU/USD history (~10–15 Twelve Data credits) and runs a head-to-head showdown between Legacy Close (`$0.35` buffer) and Upgraded Limit-Retest v2.1 (`$1.25` buffer + vetos).
+4. **Security & Data Hygiene Patch:** Removes dead `XAG/USD` (404) and strips `apikey=...` from all error logs and JSON outputs.

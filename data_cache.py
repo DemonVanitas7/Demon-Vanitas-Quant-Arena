@@ -1,16 +1,16 @@
 """
-Twelve Data Max-Depth 1H Fetcher & Parquet Cache Manager
-- Maximizes dedicated Twelve Data key safely (7 req/min token window, 720/day cap)
-- Queries /earliest_timestamp to pull maximum available 1H history without wasted calls
-- Forces timezone=UTC so Forex (default Sydney) and Crypto (default UTC) align cleanly
-- Auto-detects missing spot Forex/Gold volume and tags metadata cleanly
-- Supports incremental forward sync on cached parquet/CSV files
+Twelve Data Max-Depth Fetcher & Parquet Cache Manager (v2.1 — Security Hardened)
+- Sanitizes ALL exception and log strings so `apikey=...` can NEVER leak into logs or JSON!
+- Supports both 1H (cached from Round 1) and 15min (optional Gold FRVP Lab) timeframes.
+- Maximizes dedicated Twelve Data key safely (7 req/min token window, 720/day cap).
+- Forces timezone=UTC so Forex and Crypto align cleanly.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from collections import deque
 from datetime import datetime, timezone
@@ -22,6 +22,16 @@ import pandas as pd
 import requests
 
 import arena_config as cfg
+
+_APIKEY_RE = re.compile(r"(apikey=)[^&\s\'\"]+", flags=re.IGNORECASE)
+
+
+def sanitize_secret_text(text: str, secret_value: str = "") -> str:
+    """Redact apikey query params and raw secret strings from any error or log message."""
+    cleaned = _APIKEY_RE.sub(r"\1***REDACTED***", str(text))
+    if secret_value and len(secret_value.strip()) >= 6:
+        cleaned = cleaned.replace(secret_value.strip(), "***REDACTED***")
+    return cleaned
 
 
 def _symbol_slug(symbol: str) -> str:
@@ -76,7 +86,7 @@ class RateLimiter:
 
 
 class TwelveDataClient:
-    """Robust REST client for Twelve Data historical 1H pagination."""
+    """Robust REST client for Twelve Data historical pagination with strict secret redaction."""
 
     def __init__(self, api_key: str, limiter: Optional[RateLimiter] = None) -> None:
         self.api_key = api_key.strip()
@@ -88,7 +98,7 @@ class TwelveDataClient:
         req_params = dict(params)
         req_params["apikey"] = self.api_key
 
-        last_err: Optional[Exception] = None
+        last_err: Optional[str] = None
         for attempt in range(1, cfg.TD_MAX_RETRIES + 1):
             self.limiter.wait_for_slot(credits=1)
             try:
@@ -100,25 +110,28 @@ class TwelveDataClient:
                     print(f"[TD 429] Rate limited on {endpoint}. Cooling {wait_sec:.0f}s...")
                     time.sleep(wait_sec)
                     continue
+                if resp.status_code == 404:
+                    return {"status": "error", "code": 404, "message": f"404 Not Found for {endpoint}"}
                 resp.raise_for_status()
                 payload = resp.json()
             except (requests.RequestException, ValueError) as exc:
-                last_err = exc
+                safe_exc = sanitize_secret_text(str(exc), self.api_key)
+                last_err = safe_exc
                 backoff = min(30.0, 3.0 * attempt)
-                print(f"[TD NET] Attempt {attempt}/{cfg.TD_MAX_RETRIES} failed: {exc}. Sleeping {backoff}s...")
+                print(f"[TD NET] Attempt {attempt}/{cfg.TD_MAX_RETRIES} failed: {safe_exc}. Sleeping {backoff}s...")
                 time.sleep(backoff)
                 continue
 
             if isinstance(payload, dict) and payload.get("status") == "error":
                 code = int(payload.get("code", 0) or 0)
-                msg = str(payload.get("message", "Unknown Twelve Data error"))
+                msg = sanitize_secret_text(str(payload.get("message", "Unknown Twelve Data error")), self.api_key)
                 if code == 429 or "run out of API credits for the current minute" in msg.lower():
                     print(f"[TD LIMIT] Minute cap hit: {msg}. Sleeping 62s...")
                     time.sleep(62.0)
                     continue
                 if "daily" in msg.lower() and "credit" in msg.lower():
                     raise RuntimeError(f"Twelve Data daily quota exhausted: {msg}")
-                return payload
+                return {"status": "error", "code": code, "message": msg}
 
             return payload
 
@@ -161,8 +174,11 @@ class TwelveDataClient:
 
         payload = self._get("time_series", params)
         if not isinstance(payload, dict) or payload.get("status") == "error":
-            msg = payload.get("message", "no data") if isinstance(payload, dict) else "bad response"
-            print(f"[TD INFO] {symbol} chunk ({start_date}..{end_date}) returned no rows: {msg}")
+            msg = sanitize_secret_text(
+                payload.get("message", "no data") if isinstance(payload, dict) else "bad response",
+                self.api_key,
+            )
+            print(f"[TD INFO] {symbol} ({interval}) chunk ({start_date}..{end_date}) returned no rows: {msg}")
             return pd.DataFrame()
 
         values = payload.get("values")
@@ -233,6 +249,7 @@ def load_or_fetch_pair(
     target_start: str = cfg.TARGET_START_DATE,
     interval: str = cfg.TIMEFRAME,
     offline: bool = False,
+    max_pages: int = 14,
 ) -> Tuple[pd.DataFrame, Dict]:
     """
     Loads cached parquet/CSV if present, tops up newest bars incrementally,
@@ -275,7 +292,7 @@ def load_or_fetch_pair(
         last_ts = cached.index.max()
         if (now_utc - last_ts) >= pd.Timedelta(hours=2) and client.limiter.remaining_daily() > 0:
             fwd_start = (last_ts + pd.Timedelta(seconds=1)).strftime("%Y-%m-%d %H:%M:%S")
-            print(f"[SYNC FWD] {symbol}: fetching bars after {fwd_start}...")
+            print(f"[SYNC FWD] {symbol} ({interval}): fetching bars after {fwd_start}...")
             fwd_df = client.fetch_chunk(symbol, interval=interval, start_date=fwd_start)
             if not fwd_df.empty:
                 frames.append(fwd_df)
@@ -289,13 +306,12 @@ def load_or_fetch_pair(
         effective_floor = target_start_ts
         if earliest_avail is not None and earliest_avail > effective_floor:
             effective_floor = earliest_avail
-            print(f"[TD FLOOR] {symbol} earliest 1H available = {earliest_avail.strftime('%Y-%m-%d')}")
+            print(f"[TD FLOOR] {symbol} ({interval}) earliest available = {earliest_avail.strftime('%Y-%m-%d')}")
 
         cursor_end: Optional[pd.Timestamp] = (
             current_earliest - pd.Timedelta(seconds=1) if current_earliest is not None else now_utc
         )
 
-        max_pages = 14
         for page in range(1, max_pages + 1):
             if client.limiter.remaining_daily() <= 0:
                 print(f"[TD CAP] Daily credit cap reached during {symbol} backfill.")
@@ -304,7 +320,7 @@ def load_or_fetch_pair(
                 break
 
             end_str = cursor_end.strftime("%Y-%m-%d %H:%M:%S") if cursor_end is not None else None
-            print(f"[BACKFILL {page}/{max_pages}] {symbol} <= {end_str} (credits left: {client.limiter.remaining_daily()})")
+            print(f"[BACKFILL {page}/{max_pages}] {symbol} ({interval}) <= {end_str} (credits left: {client.limiter.remaining_daily()})")
             chunk = client.fetch_chunk(symbol, interval=interval, end_date=end_str, outputsize=cfg.TD_OUTPUTSIZE)
             if chunk.empty:
                 break
@@ -358,9 +374,11 @@ def load_universe(
     api_key: Optional[str] = None,
     cache_dir: str = cfg.CACHE_DIR,
     target_start: str = cfg.TARGET_START_DATE,
+    interval: str = cfg.TIMEFRAME,
     offline: bool = False,
+    max_pages: int = 14,
 ) -> Tuple[Dict[str, pd.DataFrame], Dict[str, Dict], int]:
-    """Load/fetch the full 1H asset universe and return (data_map, meta_map, credits_used)."""
+    """Load/fetch the asset universe and return (data_map, meta_map, credits_used)."""
     key = (api_key or os.getenv("TWELVEDATA_API_KEY", "")).strip()
     limiter = RateLimiter()
     client = TwelveDataClient(key, limiter=limiter) if (key and not offline) else None
@@ -378,24 +396,27 @@ def load_universe(
                 client=client,
                 cache_dir=cache_dir,
                 target_start=target_start,
+                interval=interval,
                 offline=(offline or client is None),
+                max_pages=max_pages,
             )
             data_map[sym] = df
             meta_map[sym] = meta
             print(
-                f"[DATA] {sym:8s} | bars={meta['bars']:6d} | "
+                f"[DATA] {sym:8s} ({interval}) | bars={meta['bars']:6d} | "
                 f"{meta['start_utc']} -> {meta['end_utc']} | vol={meta['volume_mode']}"
             )
         except Exception as exc:
-            print(f"[DATA ERR] {sym}: {exc}")
+            safe_err = sanitize_secret_text(str(exc), key)
+            print(f"[DATA ERR] {sym}: {safe_err}")
             meta_map[sym] = {
                 "symbol": sym,
-                "interval": cfg.TIMEFRAME,
+                "interval": interval,
                 "bars": 0,
                 "start_utc": None,
                 "end_utc": None,
                 "volume_mode": "error",
-                "error": str(exc),
+                "error": safe_err,
             }
 
     return data_map, meta_map, limiter.credits_used

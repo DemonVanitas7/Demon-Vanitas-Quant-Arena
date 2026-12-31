@@ -1,16 +1,16 @@
 """
-Institutional 1H Backtest & Dual-Goal Portfolio Analytics Engine (v2 — Option A + Playbook Compliant)
+Institutional 1H/15m Backtest & Dual-Goal Portfolio Analytics Engine (v2.1 — Limit-Retest + Finals)
 NON-NEGOTIABLE PLAYBOOK GUARDRAILS ENFORCED:
-  - Option A Compounding: $10,000 starting equity compounding at uniform 0.5% risk ($50 initial)
-  - Side-by-Side $10,000 Monthly Reset Prop-Payout Model (gross & 80% net USD/month)
-  - GBP/JPY Hard Risk Cap: NEVER > 0.50% even in 1.0% Post-Lock A+ Stress Mode
-  - DST-Aware NY Rollover Blackout: 4:45 PM – 6:05 PM America/New_York
-  - Anti-Chase Gate: rejects entries if next-bar open gaps > 0.30R past confirmation close
-  - Spread Cap: rejects entries if spread > 12% of SL distance
-  - Strategy 2 Gold FRVP Trap: Gold-only, London/NY only, Hard SL <= $5.00, Fixed 1:2R TP (never trailed)
-  - Hard +1.5R Trailing Floor + Strictly +ve Post-Unlock SL + Method A (50% @ 2R) & Method B (13 EMA / Open-Sky)
-  - Max 2 Simultaneous Trades (never 3!) + Zero Correlated Cluster Stacking (until Trade #1 unlocks at +1.5R)
-  - Daily Hard Stop (-1.0% = 2 losses) & Weekly Pause Circuit Breaker (-2.5%)
+ - Option A Compounding: $10,000 starting equity compounding at uniform 0.5% risk ($50 initial)
+ - Side-by-Side $10,000 Monthly Reset Prop-Payout Model (gross & 80% net USD/month)
+ - Causal Limit-Retest Execution (v2.1): places limit order at VAH/VAL for up to `limit_expiry_bars`;
+   cancels if price runs away >= 1.0R without tagging limit, if session ends, or if stop is gapped;
+   evaluates same-bar SL pessimistically first on fill bar!
+ - GBP/JPY Hard Risk Cap: NEVER > 0.50% even in 1.0% Post-Lock A+ Stress Mode
+ - DST-Aware NY Rollover Blackout: 4:45 PM – 6:05 PM America/New_York
+ - Anti-Chase <= 0.30R | Spread <= 12% of SL | Hard +1.5R Trailing Floor
+ - Max 2 Simultaneous Trades | Zero Correlated Cluster Stacking (until +1.5R unlock)
+ - Daily Hard Stop (-1.0% = 2 losses) & Weekly Pause Circuit Breaker (-2.5%)
 """
 
 from __future__ import annotations
@@ -30,10 +30,10 @@ class TradeRecord:
     strategy: str
     division: str
     pair: str
-    side: int                   # +1 long, -1 short
+    side: int
     entry_time: pd.Timestamp
     exit_time: pd.Timestamp
-    unlock_time: Optional[pd.Timestamp]  # Timestamp when trade crossed +1.5R risk-free unlock
+    unlock_time: Optional[pd.Timestamp]
     entry_price: float
     exit_price: float
     sl_dist: float
@@ -55,8 +55,9 @@ def simulate_pair_strategy(
     strat: StrategyMeta,
     benchmark_start: str = cfg.BENCHMARK_START_DATE,
     benchmark_end: str = cfg.BENCHMARK_END_DATE,
+    max_hold_bars: int = cfg.MAX_HOLD_BARS,
 ) -> List[TradeRecord]:
-    """Simulate a single Playbook-compliant strategy on a single pair's 1H feature dataframe."""
+    """Simulate a single Playbook-compliant strategy on a single pair's OHLCV feature dataframe."""
     if feat is None or len(feat) < 220:
         return []
     if strat.allowed_pairs is not None and pair not in strat.allowed_pairs:
@@ -65,6 +66,8 @@ def simulate_pair_strategy(
     sigs = strat.fn(feat)
     sides = sigs["side"]
     sl_dists = sigs["sl_dist"]
+    limit_pxs = sigs.get("limit_px", np.full(len(feat), np.nan, dtype=np.float64))
+    stop_pxs = sigs.get("stop_px", np.full(len(feat), np.nan, dtype=np.float64))
 
     idx = feat.index
     o = feat["open"].to_numpy(dtype=np.float64)
@@ -90,62 +93,134 @@ def simulate_pair_strategy(
             i += 1
             continue
 
-        entry_idx = i + 1
-        entry_ts = idx[entry_idx]
-        if entry_ts < b_start:
-            i += 1
-            continue
-        if entry_ts > b_end:
-            break
-
-        # Guardrail 1: DST-Aware NY Rollover Spread Blackout (4:45–6:05 PM NY)
-        if int(is_rollover[entry_idx]) == 1:
-            i += 1
-            continue
-
-        # Guardrail 2: Strategy-specific London/NY requirement (Strategy 2 Gold FRVP)
-        if strat.require_ldn_ny and int(is_ldn_ny[entry_idx]) == 0:
-            i += 1
-            continue
-
-        raw_open = o[entry_idx]
-        sig_close = c[i]
         bar_atr = atr[i]
         raw_sl = float(sl_dists[i])
-
-        if not np.isfinite(raw_open) or raw_open <= 0 or not np.isfinite(bar_atr) or bar_atr <= 0:
+        if not np.isfinite(bar_atr) or bar_atr <= 0 or not np.isfinite(raw_sl) or raw_sl <= 0:
             i += 1
             continue
 
-        # Guardrail 3: SL Bounds (Strategy 2 Hard $5 Gold cap vs standard ATR anti-choking)
-        if strat.max_sl_price is not None:
-            if raw_sl <= 0 or raw_sl > strat.max_sl_price:
+        # ------------------------------------------------------------------
+        # ENTRY RESOLUTION: CAUSAL LIMIT-RETEST vs NEXT-BAR OPEN
+        # ------------------------------------------------------------------
+        if strat.entry_mode == "limit_retest":
+            lim = float(limit_pxs[i])
+            stp = float(stop_pxs[i])
+            if not np.isfinite(lim) or not np.isfinite(stp):
                 i += 1
                 continue
-            sl_dist = float(raw_sl)
+            sl_dist = abs(lim - stp)
+            if strat.min_sl_price is not None and sl_dist < strat.min_sl_price:
+                i += 1
+                continue
+            if strat.max_sl_price is not None and sl_dist > strat.max_sl_price:
+                i += 1
+                continue
+
+            # Spread <= 12% of SL check before arming limit
+            spread_px = lim * spread_rate
+            if (spread_px / sl_dist) > cfg.MAX_SPREAD_TO_SL_RATIO:
+                i += 1
+                continue
+
+            # Scan next `limit_expiry_bars` bars strictly causally for a limit fill
+            filled_idx: Optional[int] = None
+            max_wait = min(n - 2, i + max(1, strat.limit_expiry_bars))
+            for k in range(i + 1, max_wait + 1):
+                if idx[k] < b_start or idx[k] > b_end:
+                    break
+                if int(is_rollover[k]) == 1:
+                    break
+                if strat.require_ldn_ny and int(is_ldn_ny[k]) == 0:
+                    break
+                if side == 1:
+                    # Cancel if bar gaps straight through stop
+                    if o[k] <= stp:
+                        break
+                    # Limit tagged if low touches limit price
+                    if l[k] <= lim:
+                        filled_idx = k
+                        break
+                    # Cancel if price ran away >= +1.0R without tagging our limit
+                    if h[k] >= lim + sl_dist:
+                        break
+                else:
+                    if o[k] >= stp:
+                        break
+                    if h[k] >= lim:
+                        filled_idx = k
+                        break
+                    if l[k] <= lim - sl_dist:
+                        break
+
+            if filled_idx is None:
+                i += 1
+                continue
+
+            entry_idx = filled_idx
+            entry_ts = idx[entry_idx]
+            entry_px = lim
+            stop_px = stp
+            one_way_cost_px = entry_px * (0.5 * spread_rate + slip_rate)
+            round_trip_cost_px = 2.0 * one_way_cost_px
+            friction_r = round_trip_cost_px / sl_dist
+
         else:
-            min_sl = cfg.MIN_SL_ATR_MULT * bar_atr
-            max_sl = cfg.MAX_SL_ATR_MULT * bar_atr
-            sl_dist = float(np.clip(raw_sl, min_sl, max_sl))
+            entry_idx = i + 1
+            entry_ts = idx[entry_idx]
+            if entry_ts < b_start:
+                i += 1
+                continue
+            if entry_ts > b_end:
+                break
 
-        # Guardrail 4: Anti-Chase <= 0.30R (reject if next-bar open gapped > 0.30R in signal direction)
-        chase_move = (raw_open - sig_close) if side == 1 else (sig_close - raw_open)
-        if (chase_move / sl_dist) > cfg.MAX_CHASE_R:
-            i += 1
-            continue
+            # Guardrail 1: DST-Aware NY Rollover Spread Blackout (4:45–6:05 PM NY)
+            if int(is_rollover[entry_idx]) == 1:
+                i += 1
+                continue
 
-        # Guardrail 5: Spread <= 12% of SL distance
-        spread_px = raw_open * spread_rate
-        if (spread_px / sl_dist) > cfg.MAX_SPREAD_TO_SL_RATIO:
-            i += 1
-            continue
+            # Guardrail 2: Strategy-specific London/NY requirement
+            if strat.require_ldn_ny and int(is_ldn_ny[entry_idx]) == 0:
+                i += 1
+                continue
 
-        one_way_cost_px = raw_open * (0.5 * spread_rate + slip_rate)
-        round_trip_cost_px = 2.0 * one_way_cost_px
-        friction_r = round_trip_cost_px / sl_dist
+            raw_open = o[entry_idx]
+            sig_close = c[i]
+            if not np.isfinite(raw_open) or raw_open <= 0:
+                i += 1
+                continue
 
-        entry_px = raw_open
-        stop_px = entry_px - sl_dist if side == 1 else entry_px + sl_dist
+            # Guardrail 3: SL Bounds
+            if strat.max_sl_price is not None:
+                if raw_sl <= 0 or raw_sl > strat.max_sl_price:
+                    i += 1
+                    continue
+                if strat.min_sl_price is not None and raw_sl < strat.min_sl_price:
+                    i += 1
+                    continue
+                sl_dist = float(raw_sl)
+            else:
+                min_sl = cfg.MIN_SL_ATR_MULT * bar_atr
+                max_sl = cfg.MAX_SL_ATR_MULT * bar_atr
+                sl_dist = float(np.clip(raw_sl, min_sl, max_sl))
+
+            # Guardrail 4: Anti-Chase <= 0.30R
+            chase_move = (raw_open - sig_close) if side == 1 else (sig_close - raw_open)
+            if (chase_move / sl_dist) > cfg.MAX_CHASE_R:
+                i += 1
+                continue
+
+            # Guardrail 5: Spread <= 12% of SL distance
+            spread_px = raw_open * spread_rate
+            if (spread_px / sl_dist) > cfg.MAX_SPREAD_TO_SL_RATIO:
+                i += 1
+                continue
+
+            one_way_cost_px = raw_open * (0.5 * spread_rate + slip_rate)
+            round_trip_cost_px = 2.0 * one_way_cost_px
+            friction_r = round_trip_cost_px / sl_dist
+            entry_px = raw_open
+            stop_px = entry_px - sl_dist if side == 1 else entry_px + sl_dist
+
         tp_px = entry_px + strat.tp_r * sl_dist if side == 1 else entry_px - strat.tp_r * sl_dist
         partial_px = entry_px + cfg.PARTIAL_BANK_R * sl_dist if side == 1 else entry_px - cfg.PARTIAL_BANK_R * sl_dist
         unlock_px = entry_px + cfg.TRAILING_UNLOCK_R * sl_dist if side == 1 else entry_px - cfg.TRAILING_UNLOCK_R * sl_dist
@@ -160,7 +235,7 @@ def simulate_pair_strategy(
         exit_px = entry_px
         exit_reason = "time_exit"
 
-        max_j = min(n - 1, entry_idx + cfg.MAX_HOLD_BARS)
+        max_j = min(n - 1, entry_idx + max_hold_bars)
         for j in range(entry_idx, max_j + 1):
             bh = h[j]
             bl = l[j]
@@ -168,7 +243,7 @@ def simulate_pair_strategy(
             j_atr = atr[j] if np.isfinite(atr[j]) and atr[j] > 0 else bar_atr
 
             if side == 1:
-                # 1) Pessimistic SL check FIRST
+                # 1) Pessimistic SL check FIRST (even on fill bar for limit orders!)
                 if bl <= stop_px:
                     exit_px = stop_px
                     realized_gross_r += rem_weight * ((exit_px - entry_px) / sl_dist)
@@ -177,20 +252,20 @@ def simulate_pair_strategy(
                     rem_weight = 0.0
                     break
 
-                # Track +1.5R risk-free unlock timestamp (Playbook Hard +1.5R Floor!)
-                if unlock_ts is None and bh >= unlock_px:
+                # For limit fill bar j == entry_idx, do NOT claim same-bar TP without knowing intrabar path
+                can_take_tp = not (strat.entry_mode == "limit_retest" and j == entry_idx)
+
+                if can_take_tp and unlock_ts is None and bh >= unlock_px:
                     unlock_ts = idx[j]
 
-                # 2) Method A: Dual-Mode Partial @ 2.0R (50% bank + strictly +ve BE)
-                if strat.exit_mode == "dual_50_2r_trail" and not partial_taken and bh >= partial_px:
+                if can_take_tp and strat.exit_mode == "dual_50_2r_trail" and not partial_taken and bh >= partial_px:
                     realized_gross_r += 0.50 * cfg.PARTIAL_BANK_R
                     rem_weight = 0.50
                     partial_taken = True
                     be_armed = True
                     stop_px = max(stop_px, entry_px + round_trip_cost_px)
 
-                # 3) Hard TP check (Strategy 2 Fixed 1:2R TP exits 100% cleanly here!)
-                if bh >= tp_px:
+                if can_take_tp and bh >= tp_px:
                     exit_px = tp_px
                     realized_gross_r += rem_weight * ((exit_px - entry_px) / sl_dist)
                     exit_idx = j
@@ -198,8 +273,7 @@ def simulate_pair_strategy(
                     rem_weight = 0.0
                     break
 
-                # 4) Method B (Playbook Strategy 3): Closed 1H candle across 13 EMA past +2.0R
-                if strat.exit_mode == "open_sky_ema13_trail" and peak_px >= partial_px and bc < ema13[j]:
+                if can_take_tp and strat.exit_mode == "open_sky_ema13_trail" and peak_px >= partial_px and bc < ema13[j]:
                     exit_px = bc
                     realized_gross_r += rem_weight * ((exit_px - entry_px) / sl_dist)
                     exit_idx = j
@@ -207,16 +281,16 @@ def simulate_pair_strategy(
                     rem_weight = 0.0
                     break
 
-                # 5) Update trailing stop AFTER bar closes (never before +1.5R floor!)
-                peak_px = max(peak_px, bh)
-                if strat.exit_mode in ("open_sky_trail", "open_sky_ema13_trail"):
-                    if not be_armed and peak_px >= unlock_px:
-                        be_armed = True
-                        stop_px = max(stop_px, entry_px + round_trip_cost_px)
-                    if be_armed and strat.exit_mode == "open_sky_trail":
+                if can_take_tp:
+                    peak_px = max(peak_px, bh)
+                    if strat.exit_mode in ("open_sky_trail", "open_sky_ema13_trail"):
+                        if not be_armed and peak_px >= unlock_px:
+                            be_armed = True
+                            stop_px = max(stop_px, entry_px + round_trip_cost_px)
+                        if be_armed and strat.exit_mode == "open_sky_trail":
+                            stop_px = max(stop_px, peak_px - strat.trail_atr_mult * j_atr)
+                    elif strat.exit_mode == "dual_50_2r_trail" and partial_taken:
                         stop_px = max(stop_px, peak_px - strat.trail_atr_mult * j_atr)
-                elif strat.exit_mode == "dual_50_2r_trail" and partial_taken:
-                    stop_px = max(stop_px, peak_px - strat.trail_atr_mult * j_atr)
 
             else:  # Short (-1)
                 if bh >= stop_px:
@@ -227,17 +301,19 @@ def simulate_pair_strategy(
                     rem_weight = 0.0
                     break
 
-                if unlock_ts is None and bl <= unlock_px:
+                can_take_tp = not (strat.entry_mode == "limit_retest" and j == entry_idx)
+
+                if can_take_tp and unlock_ts is None and bl <= unlock_px:
                     unlock_ts = idx[j]
 
-                if strat.exit_mode == "dual_50_2r_trail" and not partial_taken and bl <= partial_px:
+                if can_take_tp and strat.exit_mode == "dual_50_2r_trail" and not partial_taken and bl <= partial_px:
                     realized_gross_r += 0.50 * cfg.PARTIAL_BANK_R
                     rem_weight = 0.50
                     partial_taken = True
                     be_armed = True
                     stop_px = min(stop_px, entry_px - round_trip_cost_px)
 
-                if bl <= tp_px:
+                if can_take_tp and bl <= tp_px:
                     exit_px = tp_px
                     realized_gross_r += rem_weight * ((entry_px - exit_px) / sl_dist)
                     exit_idx = j
@@ -245,7 +321,7 @@ def simulate_pair_strategy(
                     rem_weight = 0.0
                     break
 
-                if strat.exit_mode == "open_sky_ema13_trail" and peak_px <= partial_px and bc > ema13[j]:
+                if can_take_tp and strat.exit_mode == "open_sky_ema13_trail" and peak_px <= partial_px and bc > ema13[j]:
                     exit_px = bc
                     realized_gross_r += rem_weight * ((entry_px - exit_px) / sl_dist)
                     exit_idx = j
@@ -253,15 +329,16 @@ def simulate_pair_strategy(
                     rem_weight = 0.0
                     break
 
-                peak_px = min(peak_px, bl)
-                if strat.exit_mode in ("open_sky_trail", "open_sky_ema13_trail"):
-                    if not be_armed and peak_px <= unlock_px:
-                        be_armed = True
-                        stop_px = min(stop_px, entry_px - round_trip_cost_px)
-                    if be_armed and strat.exit_mode == "open_sky_trail":
+                if can_take_tp:
+                    peak_px = min(peak_px, bl)
+                    if strat.exit_mode in ("open_sky_trail", "open_sky_ema13_trail"):
+                        if not be_armed and peak_px <= unlock_px:
+                            be_armed = True
+                            stop_px = min(stop_px, entry_px - round_trip_cost_px)
+                        if be_armed and strat.exit_mode == "open_sky_trail":
+                            stop_px = min(stop_px, peak_px + strat.trail_atr_mult * j_atr)
+                    elif strat.exit_mode == "dual_50_2r_trail" and partial_taken:
                         stop_px = min(stop_px, peak_px + strat.trail_atr_mult * j_atr)
-                elif strat.exit_mode == "dual_50_2r_trail" and partial_taken:
-                    stop_px = min(stop_px, peak_px + strat.trail_atr_mult * j_atr)
 
         if rem_weight > 0.0:
             exit_idx = max_j
@@ -303,16 +380,17 @@ def apply_playbook_portfolio_guardrails(
 ) -> Tuple[List[TradeRecord], Dict[str, int]]:
     """
     Strictly enforces Playbook Portfolio Guardrails in chronological order:
-      1. Max 2 Simultaneous Trades (never 3!)
-      2. Zero Correlated Cluster Stacking (USD/GBP/JPY/CRYPTO/METALS) unless open trade
-         is already risk-free unlocked past +1.5R (`unlock_time <= new.entry_time`).
-      3. Daily Hard Stop (-1.0% = 2 full losses) & Weekly Pause Circuit Breaker (-2.5%).
+    1. Max 2 Simultaneous Trades (never 3!)
+    2. Zero Correlated Cluster Stacking (USD/GBP/JPY/CRYPTO/METALS) unless open trade
+       is already risk-free unlocked past +1.5R (`unlock_time <= new.entry_time`).
+    3. Zero Duplicate Same-Pair Concurrent Trades (even if two pure strategies signal same pair).
+    4. Daily Hard Stop (-1.0% = 2 full losses) & Weekly Pause Circuit Breaker (-2.5%).
     """
     stats = {"blocked_max2": 0, "blocked_correlation": 0, "blocked_circuit_breaker": 0}
     if not trades:
         return [], stats
 
-    ordered = sorted(trades, key=lambda t: (t.entry_time, t.pair))
+    ordered = sorted(trades, key=lambda t: (t.entry_time, t.pair, t.strategy))
     active: List[TradeRecord] = []
     accepted: List[TradeRecord] = []
 
@@ -324,7 +402,6 @@ def apply_playbook_portfolio_guardrails(
     max_weekly_loss_r = cfg.WEEKLY_PAUSE_STOP_PCT / max(risk_pct * 100.0, 1e-6)
 
     for tr in ordered:
-        # Settle any previously accepted trades that exited on or before tr.entry_time
         still_active: List[TradeRecord] = []
         for act in active:
             if act.exit_time <= tr.entry_time:
@@ -340,7 +417,6 @@ def apply_playbook_portfolio_guardrails(
                 still_active.append(act)
         active = still_active
 
-        # Check Playbook Daily (-1.0%) & Weekly (-2.5%) Circuit Breakers
         cur_day = tr.entry_time.strftime("%Y-%m-%d")
         cur_iso = tr.entry_time.isocalendar()
         cur_wk = (int(cur_iso.year), int(cur_iso.week))
@@ -348,16 +424,17 @@ def apply_playbook_portfolio_guardrails(
             stats["blocked_circuit_breaker"] += 1
             continue
 
-        # Check Playbook Max 2 Simultaneous Trades
         if len(active) >= max_concurrent:
             stats["blocked_max2"] += 1
             continue
 
-        # Check Correlated Cluster Cap: allow 2nd trade ONLY if zero shared currencies
-        # OR existing open trade is already unlocked past +1.5R (risk-free!)
         new_clusters = cfg.PAIR_CLUSTERS.get(tr.pair, {tr.pair})
         corr_conflict = False
         for act in active:
+            # Never stack two simultaneous open positions on the exact same pair
+            if act.pair == tr.pair:
+                corr_conflict = True
+                break
             act_unlocked = (act.unlock_time is not None) and (act.unlock_time <= tr.entry_time)
             if not act_unlocked:
                 act_clusters = cfg.PAIR_CLUSTERS.get(act.pair, {act.pair})
@@ -381,14 +458,7 @@ def evaluate_trade_set(
     starting_equity: float = cfg.STARTING_EQUITY,
     min_trades_gate: int = cfg.MIN_TOTAL_TRADES,
 ) -> Dict:
-    """
-    Compute complete Option A + Playbook Dual-Goal metrics:
-      - Goal #1: Option A CMGR %, Mean/Median Monthly %, Full YYYY-MM Matrix,
-                 1.0% Stress Mode (GBP/JPY capped at 0.50%),
-                 AND $10,000 Monthly Reset Prop-Payout USD (Gross & 80% Split)
-      - Goal #2: Net Expectancy (R/Trade), Expectunity (R/Month), PF, SQN, IS vs OOS
-      - Prop-Firm Survival Gate: Max DD <= 10.0%, Max Daily DD <= 3.0% (FTMO Swing / The5ers safe)
-    """
+    """Compute complete Option A + Playbook Dual-Goal metrics."""
     if not trades:
         return _empty_metrics(risk_pct)
 
@@ -396,7 +466,6 @@ def evaluate_trade_set(
     net_rs = np.array([t.net_r for t in ordered], dtype=np.float64)
     n_trades = len(ordered)
 
-    # 1. Option A Compounded Equity Curve ($10,000 baseline @ 0.5% live equity)
     equity = starting_equity
     peak = starting_equity
     max_dd_pct = 0.0
@@ -406,12 +475,10 @@ def evaluate_trade_set(
     monthly_returns: Dict[str, float] = {}
     month_start_eq: Dict[str, float] = {}
 
-    # Track 1.0% Post-Lock A+ Stress Mode (with Playbook GBP/JPY <= 0.50% hard cap!)
     stress_eq = starting_equity
     stress_peak = starting_equity
     stress_max_dd = 0.0
 
-    # Track $10,000 Monthly Reset Prop-Account Payout (withdraws profit every month back to $10k)
     prop_monthly_usd: Dict[str, float] = {}
     prop_month_eq = starting_equity
     cur_prop_mon: Optional[str] = None
@@ -420,7 +487,6 @@ def evaluate_trade_set(
         day_key = tr.exit_time.strftime("%Y-%m-%d")
         mon_key = tr.exit_time.strftime("%Y-%m")
 
-        # Effective risk honors Playbook GBP/JPY <= 0.50% cap
         eff_risk = min(risk_pct, cfg.GBPJPY_MAX_RISK_PCT) if tr.pair == "GBP/JPY" else risk_pct
         eff_stress_risk = (
             min(cfg.STRESS_RISK_PER_TRADE, cfg.GBPJPY_MAX_RISK_PCT)
@@ -442,17 +508,15 @@ def evaluate_trade_set(
         max_dd_pct = max(max_dd_pct, dd_pct)
         monthly_returns[mon_key] = 100.0 * (equity - month_start_eq[mon_key]) / month_start_eq[mon_key]
 
-        # Stress 1.0% tracking
         stress_pnl = stress_eq * eff_stress_risk * tr.net_r
         stress_eq = max(1.0, stress_eq + stress_pnl)
         stress_peak = max(stress_peak, stress_eq)
         s_dd = 100.0 * (stress_peak - stress_eq) / stress_peak if stress_peak > 0 else 0.0
         stress_max_dd = max(stress_max_dd, s_dd)
 
-        # $10k Monthly Reset Prop-Account simulation (shrinks risk in DD, caps at $50 on $10k reset)
         if cur_prop_mon != mon_key:
             if cur_prop_mon is not None and prop_month_eq > starting_equity:
-                prop_month_eq = starting_equity  # Withdraw monthly profits back to $10,000
+                prop_month_eq = starting_equity
             cur_prop_mon = mon_key
             prop_monthly_usd.setdefault(mon_key, 0.0)
         prop_risk_usd = min(prop_month_eq * eff_risk, starting_equity * eff_risk)
@@ -482,7 +546,6 @@ def evaluate_trade_set(
     cmgr_pct = 100.0 * ((equity / starting_equity) ** (1.0 / n_months) - 1.0)
     stress_cmgr_pct = 100.0 * ((stress_eq / starting_equity) ** (1.0 / n_months) - 1.0)
 
-    # Real-world $10k Prop-Account Payout (only positive months pay out; avg gross & 80% net)
     avg_prop_gross_usd = float(np.mean(prop_payout_series))
     avg_prop_net80_usd = float(np.mean([max(0.0, x) * cfg.PROP_PAYOUT_SPLIT for x in prop_payout_series]))
 
@@ -500,7 +563,6 @@ def evaluate_trade_set(
     pos_years = sum(1 for v in yearly_r.values() if v > 0)
     total_years = max(1, len(yearly_r))
 
-    # 2. Expectancy & Edge Quality Analytics (Goal #2)
     wins = net_rs[net_rs > 0]
     losses = net_rs[net_rs <= 0]
     win_rate_pct = 100.0 * (len(wins) / n_trades)
@@ -560,7 +622,6 @@ def evaluate_trade_set(
         "trades_per_month": round(trades_per_month, 2),
         "qualified": bool(qualified),
         "prop_safe": bool(prop_safe),
-        # Goal #1 — Option A Monthly Return & $10k Prop Payout
         "cmgr_pct": round(cmgr_pct, 3),
         "mean_monthly_pct": round(mean_monthly_pct, 3),
         "median_monthly_pct": round(median_monthly_pct, 3),
@@ -575,7 +636,6 @@ def evaluate_trade_set(
         "stress_1pct_cmgr_pct": round(stress_cmgr_pct, 3),
         "stress_1pct_max_dd_pct": round(stress_max_dd, 2),
         "monthly_matrix": full_monthly_map,
-        # Goal #2 — Expectancy
         "expectancy_r": round(expectancy_r, 4),
         "expectunity_r_month": round(expectunity_r_per_month, 3),
         "total_net_r": round(total_net_r, 2),
@@ -587,7 +647,6 @@ def evaluate_trade_set(
         "sqn": round(sqn, 2),
         "is_expectancy_r": round(is_exp_r, 4),
         "oos_expectancy_r": round(oos_exp_r, 4),
-        # Risk & Consistency
         "max_dd_pct": round(max_dd_pct, 2),
         "max_daily_dd_pct": round(max_daily_dd_pct, 2),
         "max_consec_losses": int(max_consec_losses),
