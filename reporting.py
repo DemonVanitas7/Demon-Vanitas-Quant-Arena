@@ -1,12 +1,13 @@
 """
-Separate Dual-Goal Report Compiler & Auto-Chunked Telegram Broadcaster (v2.1 — Round 2 Finals)
+Separate Dual-Goal Report Compiler, Built-In The5ers Monte Carlo (INR) & Auto-Chunked Telegram Broadcaster (v2.2)
 Generates:
-  1. reports/monthly_return_report.md & .csv (GOAL #1: Option A CMGR % + $10k Prop Net80)
-  2. reports/expectancy_report.md & .csv     (GOAL #2: Highest Expectancy R/Trade + IS/OOS)
-  3. reports/finals_showdown.md              (Dedicated Round 2 Pair-Gated Finals & Upgraded Gold FRVP Comparison)
-  4. reports/pair_strategy_matrix.csv        (All-Star Per-Pair Champions)
-  5. reports/arena_leaderboard.json          (Machine-readable full ledger — 100% API-key sanitized)
-  6. reports/telegram_digest.txt             (Exact message sent to @Vanitas_Quant_Arena_bot)
+  1. reports/monthly_return_report.md & .csv   (GOAL #1: Option A CMGR % + $10k Prop Net80)
+  2. reports/expectancy_report.md & .csv       (GOAL #2: Highest Expectancy R/Trade + IS/OOS)
+  3. reports/finals_showdown.md                (Round 2 + Round 3 Grand Finals + 15m Gold FRVP Ablation + INR)
+  4. reports/the5ers_monte_carlo_inr.md & .csv (10,000-Trial Empirical The5ers Pass % + HWM Funded USD & INR Take-Home)
+  5. reports/pair_strategy_matrix.csv          (All-Star Per-Pair Champions)
+  6. reports/arena_leaderboard.json            (Machine-readable full ledger — 100% API-key sanitized)
+  7. reports/telegram_digest.txt               (Exact message sent to @Vanitas_Quant_Arena_bot)
 """
 
 from __future__ import annotations
@@ -21,6 +22,8 @@ import pandas as pd
 import requests
 
 import arena_config as cfg
+from backtest_engine import run_the5ers_monte_carlo_inr
+from data_cache import sanitize_secret_text
 
 
 def _rank_key_monthly(row: Dict) -> Tuple:
@@ -51,19 +54,38 @@ def _rank_key_dual_crown(row: Dict) -> Tuple:
     )
 
 
+def _attach_the5ers_monte_carlo(rows: List[Dict]) -> None:
+    """Attach empirical 10k-trial The5ers Monte Carlo & India INR metrics to finals & top qualified rows."""
+    for r in rows:
+        should_run = (
+            r.get("division") == "finals"
+            or (r.get("qualified") and r.get("months", 0) >= 6 and r.get("cmgr_pct", 0.0) > 0.0)
+        )
+        if should_run and r.get("monthly_matrix"):
+            r["the5ers_mc"] = run_the5ers_monte_carlo_inr(
+                monthly_matrix=r["monthly_matrix"],
+                trade_max_dd_pct=r.get("max_dd_pct", 0.0),
+                base_risk_pct=r.get("risk_pct_used", cfg.RISK_PER_TRADE),
+            )
+        else:
+            r["the5ers_mc"] = {"valid": False}
+
+
 def compile_reports(
     portfolio_results: List[Dict],
     pair_results: List[Dict],
     data_meta: Dict[str, Dict],
     credits_used: int,
     report_dir: str = cfg.REPORT_DIR,
-    run_label: str = "v2.1 Round 2 Finals (1H)",
+    run_label: str = "v2.2 Round 3 Grand Finals (1H)",
     timeframe: str = cfg.TIMEFRAME,
 ) -> Dict[str, str]:
-    """Build separate Monthly Return, Expectancy, Finals Showdown & All-Star reports."""
+    """Build separate Monthly Return, Expectancy, Finals Showdown, The5ers Monte Carlo (INR) & All-Star reports."""
     out = Path(report_dir)
     out.mkdir(parents=True, exist_ok=True)
     ts_now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+    _attach_the5ers_monte_carlo(portfolio_results)
 
     by_monthly = sorted(portfolio_results, key=_rank_key_monthly, reverse=True)
     by_expectancy = sorted(portfolio_results, key=_rank_key_expectancy, reverse=True)
@@ -84,6 +106,8 @@ def compile_reports(
     all_months = sorted(all_months_set)
 
     for rank, r in enumerate(by_monthly, start=1):
+        mc = r.get("the5ers_mc", {})
+        mc05 = mc.get("risk_050", {}) if mc.get("valid") else {}
         base = {
             "rank_monthly": rank,
             "strategy": r["strategy"],
@@ -97,6 +121,9 @@ def compile_reports(
             "median_monthly_pct": r["median_monthly_pct"],
             "prop_10k_gross_usd_mo": r["prop_10k_gross_usd_mo"],
             "prop_10k_net80_usd_mo": r["prop_10k_net80_usd_mo"],
+            "the5ers_pass_pct_05": mc05.get("pass_pct", ""),
+            "the5ers_10k_net_inr_mo": mc05.get("acct_10k", {}).get("net_mo_inr", ""),
+            "the5ers_25k_net_inr_mo": mc05.get("acct_25k", {}).get("net_mo_inr", ""),
             "ending_equity_10k": r["ending_equity_10k"],
             "stress_1pct_cmgr_pct": r["stress_1pct_cmgr_pct"],
             "stress_1pct_max_dd": r["stress_1pct_max_dd_pct"],
@@ -119,20 +146,27 @@ def compile_reports(
     mon_md_lines = [
         f"# DEMON-VANITAS QUANT ARENA ({run_label}) — GOAL #1: MONTHLY RETURN REPORT",
         f"- **Generated:** {ts_now}",
-        f"- **Model:** Option A (`${cfg.STARTING_EQUITY:,.0f}` compounding @ `{cfg.RISK_PER_TRADE*100:.2f}%` = `$50` start) + `$10k` Monthly-Reset Prop Payout (`80%` split)",
+        f"- **Model:** Option A (`${cfg.STARTING_EQUITY:,.0f}` compounding @ `{cfg.RISK_PER_TRADE*100:.2f}%`) + True High-Water-Mark The5ers INR Net Take-Home (`₹{cfg.USD_INR_RATE:.2f}/USD`, `₹0` tax <= `₹12L/yr`)",
         f"- **Playbook Guardrails:** Max 2 Trades | Zero Correlation Stack | Daily -1.0% / Weekly -2.5% Circuit Breakers | GBP/JPY <= 0.50% Cap",
         f"- **TF:** {timeframe}",
         "",
         "## Leaderboard — Ranked by Prop-Safe Option A CMGR (%)",
         "",
-        "| Rank | Strategy | Div | Gate | CMGR/mo (0.5%) | $10k Prop Net80/mo | Mean/mo | 1.0% Stress/mo | Pos Mos % | Worst Mo % | Max DD % | Daily DD % | Trades/mo |",
+        "| Rank | Strategy | Div | Gate | CMGR/mo | $10k Net80/mo | Real Net INR/mo ($10K / $25K) | 1.0% Stress/mo | Pos Mos % | Worst Mo % | Max DD % | Daily DD % | Trades/mo |",
         "|---:|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for rank, r in enumerate(by_monthly, start=1):
         gate = "PASS" if (r["prop_safe"] and r["qualified"]) else ("LOW_N" if not r["qualified"] else "DD_FAIL")
+        mc = r.get("the5ers_mc", {})
+        if mc.get("valid"):
+            i10 = mc["risk_050"]["acct_10k"]["net_mo_inr"]
+            i25 = mc["risk_050"]["acct_25k"]["net_mo_inr"]
+            inr_str = f"₹{i10:,.0f} / ₹{i25:,.0f}"
+        else:
+            inr_str = "—"
         mon_md_lines.append(
             f"| {rank} | `{r['strategy']}` | {r['division']} | {gate} | "
-            f"**{r['cmgr_pct']:+.2f}%** | **${r['prop_10k_net80_usd_mo']:,.0f}** | {r['mean_monthly_pct']:+.2f}% | "
+            f"**{r['cmgr_pct']:+.2f}%** | **${r['prop_10k_net80_usd_mo']:,.0f}** | {inr_str} | "
             f"{r['stress_1pct_cmgr_pct']:+.2f}% | {r['pos_months_pct']:.1f}% | {r['worst_month_pct']:+.2f}% | "
             f"{r['max_dd_pct']:.2f}% | {r['max_daily_dd_pct']:.2f}% | {r['trades_per_month']:.1f} |"
         )
@@ -211,53 +245,116 @@ def compile_reports(
     exp_md_path = out / "expectancy_report.md"
     exp_md_path.write_text("\n".join(exp_md_lines) + "\n", encoding="utf-8")
 
-    # 3. DEDICATED ROUND 2 FINALS & UPGRADED FRVP SHOWDOWN REPORT (.md)
+    # 3. DEDICATED ROUND 3 GRAND FINALS & 15m GOLD FRVP SHOWDOWN REPORT (.md)
     finals_md_lines = [
-        f"# ROUND 2 FINALS & UPGRADED GOLD FRVP SHOWDOWN ({run_label})",
-        f"- **Generated:** {ts_now} | **TF:** {timeframe}",
+        f"# ROUND 3 GRAND FINALS & UPGRADED GOLD FRVP SHOWDOWN ({run_label})",
+        f"- **Generated:** {ts_now} | **TF:** {timeframe} | **FX Benchmark:** `1 USD = ₹{cfg.USD_INR_RATE:.2f}`",
         "",
     ]
     if finals_rows:
         finals_md_lines.extend([
-            "## Pair-Gated Pure All-Star Finals Portfolios",
+            "## Pair-Gated Pure All-Star Finals Portfolios (R2 Benchmarks + R3 Grand Finals)",
             "",
-            "| Portfolio | Gate | CMGR/mo | $10k Net80/mo | Exp (R) | PF | WR % | IS -> OOS (R) | Max DD % | Daily DD % | Pos Yrs | Trades |",
-            "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|",
+            "| Portfolio | Gate | CMGR/mo | Exp (R) | PF | IS -> OOS (R) | Max DD % | Pos Yrs | The5ers Pass (0.5%) | 12m Surv % | Real Net INR/mo ($10K / $25K) | Trades |",
+            "|---|---|---:|---:|---:|---:|---:|---|---:|---:|---:|---:|",
         ])
         for r in finals_rows:
             gate = "PASS" if (r["prop_safe"] and r["qualified"]) else ("LOW_N" if not r["qualified"] else "DD_FAIL")
+            mc = r.get("the5ers_mc", {})
+            if mc.get("valid"):
+                r05 = mc["risk_050"]
+                p_str = f"{r05['pass_pct']:.1f}% ({r05['median_months']:.0f}m)"
+                s_str = f"{r05['funded_12m_survival_pct']:.1f}%"
+                inr_str = f"**₹{r05['acct_10k']['net_mo_inr']:,.0f} / ₹{r05['acct_25k']['net_mo_inr']:,.0f}**"
+            else:
+                p_str, s_str, inr_str = "—", "—", "—"
             finals_md_lines.append(
-                f"| `{r['strategy']}` | **{gate}** | **{r['cmgr_pct']:+.2f}%** | **${r['prop_10k_net80_usd_mo']:,.0f}** | "
-                f"{r['expectancy_r']:+.3f}R | {r['profit_factor']:.2f} | {r['win_rate_pct']:.1f}% | "
+                f"| `{r['strategy']}` | **{gate}** | **{r['cmgr_pct']:+.2f}%** | "
+                f"{r['expectancy_r']:+.3f}R | {r['profit_factor']:.2f} | "
                 f"{r['is_expectancy_r']:+.3f} -> {r['oos_expectancy_r']:+.3f} | **{r['max_dd_pct']:.2f}%** | "
-                f"{r['max_daily_dd_pct']:.2f}% | {r['positive_years']} | {r['trades']} |"
+                f"{r['positive_years']} | {p_str} | {s_str} | {inr_str} | {r['trades']} |"
             )
         finals_md_lines.append("")
 
     if frvp_rows:
         finals_md_lines.extend([
-            "## Upgraded Pure FRVP Contenders (Fixed Prior-Day VA + Limit Retest + Stop-Hunt Cushion)",
+            "## Pure Gold FRVP Trap & Ablation Showdown (Zero Hybrid Mixing)",
             "",
-            "| Strategy | Gate | Trades | WR % | Exp (R) | PF | IS -> OOS (R) | CMGR/mo | Max DD % | Pos Yrs |",
-            "|---|---|---:|---:|---:|---:|---:|---:|---:|---|",
+            "| Strategy | Gate | Trades | WR % | Avg Win R | Avg Loss R | Exp (R) | PF | IS -> OOS (R) | CMGR/mo | Max DD % | Pos Yrs |",
+            "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|",
         ])
         for r in frvp_rows:
             gate = "PASS" if (r["prop_safe"] and r["qualified"]) else ("LOW_N" if not r["qualified"] else "DD_FAIL")
             finals_md_lines.append(
                 f"| `{r['strategy']}` | {gate} | {r['trades']} | {r['win_rate_pct']:.1f}% | "
-                f"**{r['expectancy_r']:+.3f}R** | {r['profit_factor']:.2f} | "
-                f"{r['is_expectancy_r']:+.3f} -> {r['oos_expectancy_r']:+.3f} | "
+                f"{r['avg_win_r']:.2f}R | {r['avg_loss_r']:.2f}R | **{r['expectancy_r']:+.3f}R** | "
+                f"{r['profit_factor']:.2f} | {r['is_expectancy_r']:+.3f} -> {r['oos_expectancy_r']:+.3f} | "
                 f"{r['cmgr_pct']:+.2f}% | {r['max_dd_pct']:.2f}% | {r['positive_years']} |"
             )
 
     finals_md_path = out / "finals_showdown.md"
     finals_md_path.write_text("\n".join(finals_md_lines) + "\n", encoding="utf-8")
 
-    # 4. PAIR-BY-PAIR MATRIX & ALL-STAR CHAMPIONS
+    # 4. NEW v2.2: DEDICATED THE5ERS MONTE CARLO & INDIA INR TAKE-HOME REPORT (.md + .csv)
+    mc_rows = []
+    mc_cols = [
+        "strategy", "division", "gate", "risk_pct", "pass_pct", "median_months",
+        "p75_months", "expected_tries", "funded_12m_survival_pct", "funded_avg_gross_mo_pct",
+        "acct_10k_net_mo_usd", "acct_10k_net_mo_inr", "acct_25k_net_mo_usd",
+        "acct_25k_net_mo_inr", "acct_25k_net_yr_inr", "acct_25k_tax_yr_inr",
+    ]
+    mc_md_lines = [
+        f"# THE5ERS HIGH STAKES CLASSIC MONTE CARLO & INDIA INR NET TAKE-HOME ({run_label})",
+        f"- **Generated:** {ts_now} | **Trials:** `{cfg.MC_TRIALS:,}` (2-Month Block Bootstrap + Intramonth DD Cushion)",
+        f"- **The5ers Rules Modeled:** `8%` Phase 1 + `5%` Phase 2, `10%` Static Max Loss, `80%` Split, `3.5%` Withdrawal Fee",
+        f"- **India Rail & Tax:** Rise Local INR (`$10` flat + `1.50%` FX) @ **`₹{cfg.USD_INR_RATE:.2f}/USD`** · FY 2026-27 New Tax Regime (`₹0` tax <= `₹12,00,000/yr`)",
+        "",
+        "## Empirical Pass Odds & True High-Water-Mark Funded Take-Home (`0.50%` vs `0.65%` Risk)",
+        "",
+        "| Strategy | Gate | Risk | Pass % | Med Mos | 12m Surv % | $10K Net/mo (USD / INR) | $25K Net/mo (USD / INR) | $25K Net/yr (INR) |",
+        "|---|---|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    for r in by_monthly:
+        mc = r.get("the5ers_mc", {})
+        if not mc.get("valid"):
+            continue
+        gate = "PASS" if (r["prop_safe"] and r["qualified"]) else ("LOW_N" if not r["qualified"] else "DD_FAIL")
+        for r_label, r_key in (("0.50%", "risk_050"), ("0.65%", "risk_065")):
+            d = mc[r_key]
+            mc_rows.append({
+                "strategy": r["strategy"],
+                "division": r["division"],
+                "gate": gate,
+                "risk_pct": r_label,
+                "pass_pct": d["pass_pct"],
+                "median_months": d["median_months"],
+                "p75_months": d["p75_months"],
+                "expected_tries": d["expected_tries"],
+                "funded_12m_survival_pct": d["funded_12m_survival_pct"],
+                "funded_avg_gross_mo_pct": d["funded_avg_gross_mo_pct"],
+                "acct_10k_net_mo_usd": d["acct_10k"]["net_mo_usd"],
+                "acct_10k_net_mo_inr": d["acct_10k"]["net_mo_inr"],
+                "acct_25k_net_mo_usd": d["acct_25k"]["net_mo_usd"],
+                "acct_25k_net_mo_inr": d["acct_25k"]["net_mo_inr"],
+                "acct_25k_net_yr_inr": d["acct_25k"]["net_yr_inr"],
+                "acct_25k_tax_yr_inr": d["acct_25k"]["tax_yr_inr"],
+            })
+            mc_md_lines.append(
+                f"| `{r['strategy']}` | {gate} | {r_label} | **{d['pass_pct']:.1f}%** | {d['median_months']:.1f}m | "
+                f"{d['funded_12m_survival_pct']:.1f}% | ${d['acct_10k']['net_mo_usd']:.2f} (**₹{d['acct_10k']['net_mo_inr']:,.0f}**) | "
+                f"${d['acct_25k']['net_mo_usd']:.2f} (**₹{d['acct_25k']['net_mo_inr']:,.0f}**) | ₹{d['acct_25k']['net_yr_inr']:,.0f} |"
+            )
+
+    mc_csv_path = out / "the5ers_monte_carlo_inr.csv"
+    pd.DataFrame(mc_rows, columns=mc_cols).to_csv(mc_csv_path, index=False)
+    mc_md_path = out / "the5ers_monte_carlo_inr.md"
+    mc_md_path.write_text("\n".join(mc_md_lines) + "\n", encoding="utf-8")
+
+    # 5. PAIR-BY-PAIR MATRIX & ALL-STAR CHAMPIONS
     pair_csv_path = out / "pair_strategy_matrix.csv"
     pair_df = pd.DataFrame(pair_results)
     if not pair_df.empty:
-        drop_cols = [c for c in ("monthly_matrix", "yearly_r") if c in pair_df.columns]
+        drop_cols = [c for c in ("monthly_matrix", "yearly_r", "the5ers_mc") if c in pair_df.columns]
         pair_df.drop(columns=drop_cols).to_csv(pair_csv_path, index=False)
     else:
         pd.DataFrame(columns=["pair", "strategy", "trades", "cmgr_pct", "expectancy_r"]).to_csv(
@@ -281,12 +378,13 @@ def compile_reports(
                 "best_expectancy_trades": best_exp["trades"],
             }
 
-    # 5. MASTER MACHINE-READABLE JSON LEDGER
+    # 6. MASTER MACHINE-READABLE JSON LEDGER
     ledger = {
-        "version": "v2.1_finals_upgraded_frvp",
+        "version": "v2.2_round3_grand_finals_mc_inr",
         "run_label": run_label,
         "generated_utc": ts_now,
         "starting_equity_usd": cfg.STARTING_EQUITY,
+        "usd_inr_rate": cfg.USD_INR_RATE,
         "timeframe": timeframe,
         "benchmark_window": [cfg.BENCHMARK_START_DATE, cfg.BENCHMARK_END_DATE],
         "twelvedata_credits_used": credits_used,
@@ -308,7 +406,7 @@ def compile_reports(
     json_path = out / "arena_leaderboard.json"
     json_path.write_text(json.dumps(ledger, indent=2), encoding="utf-8")
 
-    # 6. TELEGRAM DIGEST TEXT
+    # 7. TELEGRAM DIGEST TEXT
     digest = build_telegram_digest(
         by_monthly=by_monthly,
         by_expectancy=by_expectancy,
@@ -328,6 +426,8 @@ def compile_reports(
         "expectancy_md": str(exp_md_path),
         "expectancy_csv": str(exp_csv_path),
         "finals_md": str(finals_md_path),
+        "the5ers_mc_md": str(mc_md_path),
+        "the5ers_mc_csv": str(mc_csv_path),
         "pair_csv": str(pair_csv_path),
         "ledger_json": str(json_path),
         "telegram_digest": str(digest_path),
@@ -343,29 +443,38 @@ def build_telegram_digest(
     frvp_rows: List[Dict],
     data_meta: Dict[str, Dict],
     credits_used: int,
-    run_label: str = "v2.1 Round 2 Finals",
+    run_label: str = "v2.2 Round 3 Grand Finals",
 ) -> str:
     total_bars = sum(int(m.get("bars", 0)) for m in data_meta.values())
     lines = [
         f"⚔️ DEMON-VANITAS QUANT ARENA — {run_label}",
-        f"Option A: ${cfg.STARTING_EQUITY:,.0f} @ {cfg.RISK_PER_TRADE*100:.2f}% | Guardrails ON",
+        f"Option A: ${cfg.STARTING_EQUITY:,.0f} @ {cfg.RISK_PER_TRADE*100:.2f}% | Guardrails ON | ₹{cfg.USD_INR_RATE:.2f}/USD",
         f"Bars: {total_bars:,} | TD Credits: {credits_used} | API Keys Redacted",
     ]
 
     if finals_rows:
-        lines.extend(["", "🏟️ ROUND 2 PAIR-GATED FINALS (Prop Gate <=10% DD / <=3% Daily)"])
+        lines.extend(["", "🏟️ ROUND 3 GRAND FINALS (Prop <=10% DD | The5ers MC + Real Net INR)"])
         for i, r in enumerate(finals_rows, start=1):
             gate = "✅ PASS" if (r["prop_safe"] and r["qualified"]) else ("⚠️ LOW_N" if not r["qualified"] else "⚠️ DD_FAIL")
+            mc = r.get("the5ers_mc", {})
+            mc_line = ""
+            if mc.get("valid"):
+                r05 = mc["risk_050"]
+                mc_line = (
+                    f"\n   The5ers(0.5%): Pass {r05['pass_pct']:.1f}% ({r05['median_months']:.0f}m) | "
+                    f"12m Surv {r05['funded_12m_survival_pct']:.1f}% | "
+                    f"Net: ₹{r05['acct_10k']['net_mo_inr']:,.0f} ($10K) / ₹{r05['acct_25k']['net_mo_inr']:,.0f} ($25K)"
+                )
             lines.append(
                 f"{i}. {gate} | {r['strategy']}\n"
-                f"   CMGR: {r['cmgr_pct']:+.2f}%/mo | $10k Net80: ${r['prop_10k_net80_usd_mo']:,.0f}/mo\n"
-                f"   Exp: {r['expectancy_r']:+.3f}R (OOS {r['oos_expectancy_r']:+.3f}R) | PF: {r['profit_factor']:.2f} | "
-                f"DD: {r['max_dd_pct']:.2f}% | Yrs: {r['positive_years']}"
+                f"   CMGR: {r['cmgr_pct']:+.2f}%/mo | Exp: {r['expectancy_r']:+.3f}R (OOS {r['oos_expectancy_r']:+.3f}R) | "
+                f"PF: {r['profit_factor']:.2f} | DD: {r['max_dd_pct']:.2f}% | Yrs: {r['positive_years']}"
+                f"{mc_line}"
             )
 
     gold_frvp = [r for r in frvp_rows if ("Gold" in r["strategy"])]
     if gold_frvp:
-        lines.extend(["", "🥇 UPGRADED GOLD FRVP TRAP SHOWDOWN (Limit Retest + Vetos)"])
+        lines.extend(["", "🥇 GOLD FRVP TRAP ABLATION SHOWDOWN (Price-Scaled SL vs Legacy)"])
         for r in gold_frvp:
             gate = "✅" if (r["prop_safe"] and r["qualified"]) else "⚠️"
             lines.append(
@@ -377,10 +486,14 @@ def build_telegram_digest(
     lines.extend(["", "🏆 GOAL #1 — TOP 5 OVERALL MONTHLY RETURN"])
     for i, r in enumerate(by_monthly[:5], start=1):
         gate = "✅" if (r["prop_safe"] and r["qualified"]) else "⚠️"
+        mc = r.get("the5ers_mc", {})
+        inr_tag = ""
+        if mc.get("valid"):
+            r05 = mc["risk_050"]
+            inr_tag = f" | ₹{r05['acct_25k']['net_mo_inr']:,.0f}/mo ($25K)"
         lines.append(
             f"{i}. {gate} {r['strategy']} ({r['division']})\n"
-            f"   CMGR: {r['cmgr_pct']:+.2f}%/mo | $10k Net80: ${r['prop_10k_net80_usd_mo']:,.0f}/mo | "
-            f"DD: {r['max_dd_pct']:.1f}% | Tr/mo: {r['trades_per_month']:.1f}"
+            f"   CMGR: {r['cmgr_pct']:+.2f}%/mo | DD: {r['max_dd_pct']:.1f}% | Tr/mo: {r['trades_per_month']:.1f}{inr_tag}"
         )
 
     lines.extend(["", "🎯 GOAL #2 — TOP 5 OVERALL EXPECTANCY (R / TRADE)"])
@@ -395,12 +508,20 @@ def build_telegram_digest(
     if by_dual:
         top = by_dual[0]
         gate = "✅ PROP-SAFE" if (top["prop_safe"] and top["qualified"]) else "⚠️ DD BREACH"
+        mc = top.get("the5ers_mc", {})
+        inr_summary = ""
+        if mc.get("valid"):
+            r05 = mc["risk_050"]
+            inr_summary = (
+                f"\nThe5ers Pass: {r05['pass_pct']:.1f}% ({r05['median_months']:.0f}m) | "
+                f"Real Net: ₹{r05['acct_10k']['net_mo_inr']:,.0f}/mo ($10K) | ₹{r05['acct_25k']['net_mo_inr']:,.0f}/mo ($25K)"
+            )
         lines.extend([
             "",
             f"👑 DUAL-CROWN CHAMPION ({gate})",
             f"{top['strategy']} | {top['expectunity_r_month']:+.2f} R/mo | "
-            f"CMGR {top['cmgr_pct']:+.2f}% | $10k Net80 ${top['prop_10k_net80_usd_mo']:,.0f}/mo | "
-            f"Exp {top['expectancy_r']:+.3f}R | DD {top['max_dd_pct']:.2f}% | Score {top['arena_score']}/100",
+            f"CMGR {top['cmgr_pct']:+.2f}% | Exp {top['expectancy_r']:+.3f}R | "
+            f"DD {top['max_dd_pct']:.2f}% | Score {top['arena_score']}/100{inr_summary}",
         ])
 
     return "\n".join(lines)
@@ -444,9 +565,11 @@ def send_telegram_report(text: str, bot_token: str = "", chat_id: str = "") -> b
                 timeout=20,
             )
             if resp.status_code != 200:
-                print(f"[TG ERR] Chunk {idx}/{len(chunks)} HTTP {resp.status_code}: {resp.text[:200]}")
+                safe_body = sanitize_secret_text(resp.text[:200], token)
+                print(f"[TG ERR] Chunk {idx}/{len(chunks)} HTTP {resp.status_code}: {safe_body}")
                 ok_all = False
         except requests.RequestException as exc:
-            print(f"[TG ERR] Chunk {idx}/{len(chunks)} network failure: {exc}")
+            safe_exc = sanitize_secret_text(str(exc), token)
+            print(f"[TG ERR] Chunk {idx}/{len(chunks)} network failure: {safe_exc}")
             ok_all = False
     return ok_all

@@ -1,19 +1,21 @@
 """
-Zero-Look-Ahead 1H/15m + Causal HTF (4H) + Fixed Prior-Day UTC FRVP + 5d FRVP + Pure SMC + DST Session Engine (v2.1)
+Zero-Look-Ahead 1H/15m + Causal HTF (4H) + Fixed Prior-Day UTC FRVP + 5d FRVP + Pure SMC + DST Session Engine (v2.2)
 STRICT CAUSALITY GUARANTEE:
- - Every indicator at index `i` uses ONLY data from bars `<= i`.
- - Fixed Prior-Day UTC FRVP (`day_vah`, `day_val`, `day_poc`) is computed strictly from
-   the COMPLETED prior UTC trading day (`D-1`) and stays locked horizontally across all of day `D`.
- - Day-before-yesterday (`prev2_day_vah`, `prev2_day_val`) enables the Balanced Value / Migration Veto
-   so Gold FRVP Traps NEVER fade runaway imbalanced trend days.
- - 4H bars use label='right', closed='left' so bar `i` ONLY reads the LAST CLOSED 4H candle.
- - Swing pivots are confirmed strictly AFTER `right` bars have closed (no repainting).
+  - Every indicator at index `i` uses ONLY data from bars `<= i`.
+  - Fixed Prior-Day UTC FRVP (`day_vah`, `day_val`, `day_poc`) is computed strictly from
+    the COMPLETED prior UTC trading day (`D-1`) and stays locked horizontally across all of day `D`.
+  - NEW v2.2: `ema_fan_atr` = |EMA13 - EMA55| / ATR14 (live-validated 1H anti-chop filter).
+  - NEW v2.2: `is_holiday_blackout` = 1 on Dec 24, Dec 25, Dec 31, Jan 1 UTC (full-market shutdown shield).
+  - 4H bars use label='right', closed='left' so bar `i` ONLY reads the LAST CLOSED 4H candle.
+  - Swing pivots are confirmed strictly AFTER `right` bars have closed (no repainting).
 """
 
 from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+
+import arena_config as cfg
 
 
 def _ema(arr: np.ndarray, span: int) -> np.ndarray:
@@ -131,14 +133,7 @@ def _compute_va_slice(
 def _fixed_prior_day_frvp(
     df: pd.DataFrame, weight: np.ndarray, n_bins: int = 24
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """
-    STRICTLY CAUSAL Fixed Prior-Day UTC Session FRVP (v2.1 Upgrade for Playbook Strategy 2):
-    - On trading day D, returns the FIXED horizontal (POC, VAH, VAL) of completed day D-1
-      plus (prev2_vah, prev2_val) of day D-2 and a causal Value Migration flag:
-        +1 = Bullish Imbalance (D-1 VAL > D-2 VAH — value shifted cleanly up -> DO NOT short VAH!)
-        -1 = Bearish Imbalance (D-1 VAH < D-2 VAL — value shifted cleanly down -> DO NOT buy VAL!)
-         0 = Overlapping / Balanced Value (ideal for FRVP Trap fades!)
-    """
+    """STRICTLY CAUSAL Fixed Prior-Day UTC Session FRVP."""
     n = len(df)
     day_poc = np.full(n, np.nan, dtype=np.float64)
     day_vah = np.full(n, np.nan, dtype=np.float64)
@@ -156,7 +151,6 @@ def _fixed_prior_day_frvp(
     close = df["close"].to_numpy(dtype=np.float64)
     typical = (high + low + close) / 3.0
 
-    # Track prior completed day's slice indices causally
     cur_date = dates[0]
     day_start = 0
 
@@ -170,7 +164,6 @@ def _fixed_prior_day_frvp(
     for i in range(n):
         d = dates[i]
         if d != cur_date:
-            # Previous day [day_start : i] just completed strictly before bar i!
             if i - day_start >= 4:
                 p_poc, p_vah, p_val = _compute_va_slice(
                     typical[day_start:i],
@@ -186,11 +179,11 @@ def _fixed_prior_day_frvp(
                 d1_vah = p_vah
                 d1_val = p_val
                 if np.isfinite(d1_val) and np.isfinite(d2_vah) and d1_val > d2_vah:
-                    mig_flag = 1   # Strong upward value shift
+                    mig_flag = 1
                 elif np.isfinite(d1_vah) and np.isfinite(d2_val) and d1_vah < d2_val:
-                    mig_flag = -1  # Strong downward value shift
+                    mig_flag = -1
                 else:
-                    mig_flag = 0   # Balanced / overlapping value
+                    mig_flag = 0
             cur_date = d
             day_start = i
 
@@ -325,7 +318,7 @@ def _prior_day_levels(df: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
 
 def compute_features(df: pd.DataFrame) -> pd.DataFrame:
     """
-    Compute full causal 1H/15m + 4H + Pure SMC + Fixed Prior-Day FRVP + 5d FRVP + DST Session features.
+    Compute full causal 1H/15m + 4H + Pure SMC + Fixed Prior-Day FRVP + 5d FRVP + DST Session + Holiday features.
     Zero look-ahead guaranteed across every column.
     """
     if df is None or df.empty:
@@ -356,7 +349,7 @@ def compute_features(df: pd.DataFrame) -> pd.DataFrame:
     feat["adx14"] = _adx(h, l, c, 14)
     feat["rsi14"] = _rsi(c, 14)
 
-    # Playbook Strategy 3 Anti-Chop Filter: Normalized 55 EMA 10-bar slope in ATR units
+    # Playbook Strategy 3 Anti-Chop Filters: 55 EMA 10-bar slope & 1H EMA13/55 Fan (ATR units)
     ema55_lag10 = pd.Series(ema55).shift(10).to_numpy(dtype=np.float64)
     ema55_slope_atr = np.zeros_like(ema55)
     np.divide(
@@ -366,6 +359,15 @@ def compute_features(df: pd.DataFrame) -> pd.DataFrame:
         where=np.isfinite(ema55_lag10) & np.isfinite(atr14) & (atr14 > 1e-12),
     )
     feat["ema55_slope_atr"] = ema55_slope_atr
+
+    ema_fan_atr = np.zeros_like(ema55)
+    np.divide(
+        np.abs(ema13 - ema55),
+        atr14,
+        out=ema_fan_atr,
+        where=np.isfinite(atr14) & (atr14 > 1e-12),
+    )
+    feat["ema_fan_atr"] = ema_fan_atr
 
     # Strictly CAUSAL Volume / Activity Ratio (20 MA baseline per Playbook)
     v_pos = pd.Series((v > 0).astype(np.float64))
@@ -516,7 +518,7 @@ def compute_features(df: pd.DataFrame) -> pd.DataFrame:
     feat["fvg_bear_hi"] = pd.Series(fvg_bear_hi).ffill(limit=16).to_numpy()
     feat["fvg_bear_lo"] = pd.Series(fvg_bear_lo).ffill(limit=16).to_numpy()
 
-    # NEW v2.1: Causal Fixed Prior-Day UTC FRVP (00:00-23:59 UTC locked horizontally!)
+    # Causal Fixed Prior-Day UTC FRVP (00:00-23:59 UTC locked horizontally!)
     day_poc, day_vah, day_val, prev2_vah, prev2_val, va_mig = _fixed_prior_day_frvp(feat, frvp_weight, n_bins=24)
     feat["day_frvp_poc"] = day_poc
     feat["day_frvp_vah"] = day_vah
@@ -555,5 +557,13 @@ def compute_features(df: pd.DataFrame) -> pd.DataFrame:
     feat["is_ldn_ny"] = ((ldn_hr >= 8) & (ny_hr <= 13)).astype(np.int8)
     # Playbook NY Rollover Blackout: 4:45 PM - 6:05 PM NY (1H bars starting at 16:00 or 17:00 NY)
     feat["is_ny_rollover"] = np.isin(ny_hr, [16, 17]).astype(np.int8)
+
+    # NEW v2.2: Year-End Full-Market Holiday Blackout (Dec 24-25, Dec 31-Jan 1 UTC)
+    months = feat.index.month.to_numpy()
+    days = feat.index.day.to_numpy()
+    hol_mask = np.zeros(len(feat), dtype=bool)
+    for hm, hd in cfg.HOLIDAY_BLACKOUT_MMDD:
+        hol_mask |= (months == hm) & (days == hd)
+    feat["is_holiday_blackout"] = hol_mask.astype(np.int8)
 
     return feat

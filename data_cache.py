@@ -1,7 +1,7 @@
 """
-Twelve Data Max-Depth Fetcher & Parquet Cache Manager (v2.1 — Security Hardened)
+Twelve Data Max-Depth Fetcher & Parquet Cache Manager (v2.2 — Security Hardened)
 - Sanitizes ALL exception and log strings so `apikey=...` can NEVER leak into logs or JSON!
-- Supports both 1H (cached from Round 1) and 15min (optional Gold FRVP Lab) timeframes.
+- Supports both 1H (cached 348,960 bars) and 15min (cached 60,000 Gold bars) offline & live modes.
 - Maximizes dedicated Twelve Data key safely (7 req/min token window, 720/day cap).
 - Forces timezone=UTC so Forex and Crypto align cleanly.
 """
@@ -24,11 +24,13 @@ import requests
 import arena_config as cfg
 
 _APIKEY_RE = re.compile(r"(apikey=)[^&\s\'\"]+", flags=re.IGNORECASE)
+_TG_BOT_RE = re.compile(r"(bot)[0-9]+:[A-Za-z0-9_-]+", flags=re.IGNORECASE)
 
 
 def sanitize_secret_text(text: str, secret_value: str = "") -> str:
-    """Redact apikey query params and raw secret strings from any error or log message."""
+    """Redact apikey query params, Telegram bot tokens, and raw secret strings."""
     cleaned = _APIKEY_RE.sub(r"\1***REDACTED***", str(text))
+    cleaned = _TG_BOT_RE.sub(r"\1***REDACTED***", cleaned)
     if secret_value and len(secret_value.strip()) >= 6:
         cleaned = cleaned.replace(secret_value.strip(), "***REDACTED***")
     return cleaned

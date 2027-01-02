@@ -1,16 +1,19 @@
 """
-Institutional 1H/15m Backtest & Dual-Goal Portfolio Analytics Engine (v2.1 — Limit-Retest + Finals)
+Institutional 1H/15m Backtest, Dual-Goal Portfolio Analytics & Empirical The5ers Monte Carlo + INR Engine (v2.2)
 NON-NEGOTIABLE PLAYBOOK GUARDRAILS ENFORCED:
- - Option A Compounding: $10,000 starting equity compounding at uniform 0.5% risk ($50 initial)
- - Side-by-Side $10,000 Monthly Reset Prop-Payout Model (gross & 80% net USD/month)
- - Causal Limit-Retest Execution (v2.1): places limit order at VAH/VAL for up to `limit_expiry_bars`;
-   cancels if price runs away >= 1.0R without tagging limit, if session ends, or if stop is gapped;
-   evaluates same-bar SL pessimistically first on fill bar!
- - GBP/JPY Hard Risk Cap: NEVER > 0.50% even in 1.0% Post-Lock A+ Stress Mode
- - DST-Aware NY Rollover Blackout: 4:45 PM – 6:05 PM America/New_York
- - Anti-Chase <= 0.30R | Spread <= 12% of SL | Hard +1.5R Trailing Floor
- - Max 2 Simultaneous Trades | Zero Correlated Cluster Stacking (until +1.5R unlock)
- - Daily Hard Stop (-1.0% = 2 losses) & Weekly Pause Circuit Breaker (-2.5%)
+  - Option A Compounding: $10,000 starting equity compounding at uniform 0.5% risk ($50 initial)
+  - Side-by-Side $10,000 Monthly Reset Prop-Payout Model + True High-Water-Mark Funded Survival & India INR Net Take-Home
+  - Causal Limit-Retest Execution: places limit order at VAH/VAL for up to `limit_expiry_bars`;
+    evaluates same-bar SL pessimistically first on fill bar!
+  - NEW v2.2: Price-Scaled SL Bounds (`max_sl_price_pct` / `min_sl_price_pct`) for 15m Gold FRVP across $2k-$6k Gold
+  - NEW v2.2: Year-End Full-Market Holiday Blackout (`Dec 24-25`, `Dec 31-Jan 1` UTC)
+  - NEW v2.2: Per-Pair Volatility Risk Caps (e.g., 0.40% BTC/ETH in FINALS_G & FINALS_H)
+  - NEW v2.2: Built-In 10,000-Trial Empirical 2-Month Block Bootstrap The5ers Monte Carlo + FY 2026-27 India Tax & INR Net Take-Home
+  - GBP/JPY Hard Risk Cap: NEVER > 0.50% even in 1.0% Post-Lock A+ Stress Mode
+  - DST-Aware NY Rollover Blackout: 4:45 PM – 6:05 PM America/New_York
+  - Anti-Chase <= 0.30R | Spread <= 12% of SL | Hard +1.5R Trailing Floor
+  - Max 2 Simultaneous Trades | Zero Correlated Cluster Stacking (until +1.5R unlock)
+  - Daily Hard Stop (-1.0% = 2 losses) & Weekly Pause Circuit Breaker (-2.5%)
 """
 
 from __future__ import annotations
@@ -49,6 +52,19 @@ def _pair_friction_rate(pair: str) -> Tuple[float, float]:
     return info["spread_bps"] * 1e-4, info["slippage_bps"] * 1e-4
 
 
+def _resolve_sl_bounds(strat: StrategyMeta, ref_px: float) -> Tuple[Optional[float], Optional[float]]:
+    """Resolve effective (min_sl, max_sl) price bounds supporting fixed USD and % of price."""
+    min_sl = strat.min_sl_price
+    max_sl = strat.max_sl_price
+    if strat.min_sl_price_pct is not None and np.isfinite(ref_px) and ref_px > 0:
+        pct_min = max(2.0, ref_px * strat.min_sl_price_pct)
+        min_sl = max(min_sl, pct_min) if min_sl is not None else pct_min
+    if strat.max_sl_price_pct is not None and np.isfinite(ref_px) and ref_px > 0:
+        pct_max = max(5.0, ref_px * strat.max_sl_price_pct)
+        max_sl = min(max_sl, pct_max) if max_sl is not None else pct_max
+    return min_sl, max_sl
+
+
 def simulate_pair_strategy(
     pair: str,
     feat: pd.DataFrame,
@@ -78,6 +94,11 @@ def simulate_pair_strategy(
     atr = feat["atr14"].to_numpy(dtype=np.float64)
     is_rollover = feat["is_ny_rollover"].to_numpy(dtype=np.int8)
     is_ldn_ny = feat["is_ldn_ny"].to_numpy(dtype=np.int8)
+    is_holiday = (
+        feat["is_holiday_blackout"].to_numpy(dtype=np.int8)
+        if "is_holiday_blackout" in feat.columns
+        else np.zeros(len(feat), dtype=np.int8)
+    )
 
     spread_rate, slip_rate = _pair_friction_rate(pair)
     b_start = pd.to_datetime(benchmark_start, utc=True)
@@ -109,10 +130,11 @@ def simulate_pair_strategy(
                 i += 1
                 continue
             sl_dist = abs(lim - stp)
-            if strat.min_sl_price is not None and sl_dist < strat.min_sl_price:
+            eff_min_sl, eff_max_sl = _resolve_sl_bounds(strat, lim)
+            if eff_min_sl is not None and sl_dist < eff_min_sl:
                 i += 1
                 continue
-            if strat.max_sl_price is not None and sl_dist > strat.max_sl_price:
+            if eff_max_sl is not None and sl_dist > eff_max_sl:
                 i += 1
                 continue
 
@@ -130,17 +152,16 @@ def simulate_pair_strategy(
                     break
                 if int(is_rollover[k]) == 1:
                     break
+                if strat.respect_holiday_blackout and int(is_holiday[k]) == 1:
+                    break
                 if strat.require_ldn_ny and int(is_ldn_ny[k]) == 0:
                     break
                 if side == 1:
-                    # Cancel if bar gaps straight through stop
                     if o[k] <= stp:
                         break
-                    # Limit tagged if low touches limit price
                     if l[k] <= lim:
                         filled_idx = k
                         break
-                    # Cancel if price ran away >= +1.0R without tagging our limit
                     if h[k] >= lim + sl_dist:
                         break
                 else:
@@ -178,6 +199,11 @@ def simulate_pair_strategy(
                 i += 1
                 continue
 
+            # Guardrail 1b (NEW v2.2): Year-End Full-Market Holiday Blackout
+            if strat.respect_holiday_blackout and int(is_holiday[entry_idx]) == 1:
+                i += 1
+                continue
+
             # Guardrail 2: Strategy-specific London/NY requirement
             if strat.require_ldn_ny and int(is_ldn_ny[entry_idx]) == 0:
                 i += 1
@@ -189,12 +215,13 @@ def simulate_pair_strategy(
                 i += 1
                 continue
 
-            # Guardrail 3: SL Bounds
-            if strat.max_sl_price is not None:
-                if raw_sl <= 0 or raw_sl > strat.max_sl_price:
+            # Guardrail 3: SL Bounds (Fixed USD, Price-Percentage, or ATR Clipped)
+            eff_min_sl, eff_max_sl = _resolve_sl_bounds(strat, raw_open)
+            if eff_max_sl is not None:
+                if raw_sl <= 0 or raw_sl > eff_max_sl:
                     i += 1
                     continue
-                if strat.min_sl_price is not None and raw_sl < strat.min_sl_price:
+                if eff_min_sl is not None and raw_sl < eff_min_sl:
                     i += 1
                     continue
                 sl_dist = float(raw_sl)
@@ -243,7 +270,6 @@ def simulate_pair_strategy(
             j_atr = atr[j] if np.isfinite(atr[j]) and atr[j] > 0 else bar_atr
 
             if side == 1:
-                # 1) Pessimistic SL check FIRST (even on fill bar for limit orders!)
                 if bl <= stop_px:
                     exit_px = stop_px
                     realized_gross_r += rem_weight * ((exit_px - entry_px) / sl_dist)
@@ -252,7 +278,6 @@ def simulate_pair_strategy(
                     rem_weight = 0.0
                     break
 
-                # For limit fill bar j == entry_idx, do NOT claim same-bar TP without knowing intrabar path
                 can_take_tp = not (strat.entry_mode == "limit_retest" and j == entry_idx)
 
                 if can_take_tp and unlock_ts is None and bh >= unlock_px:
@@ -380,11 +405,11 @@ def apply_playbook_portfolio_guardrails(
 ) -> Tuple[List[TradeRecord], Dict[str, int]]:
     """
     Strictly enforces Playbook Portfolio Guardrails in chronological order:
-    1. Max 2 Simultaneous Trades (never 3!)
-    2. Zero Correlated Cluster Stacking (USD/GBP/JPY/CRYPTO/METALS) unless open trade
-       is already risk-free unlocked past +1.5R (`unlock_time <= new.entry_time`).
-    3. Zero Duplicate Same-Pair Concurrent Trades (even if two pure strategies signal same pair).
-    4. Daily Hard Stop (-1.0% = 2 full losses) & Weekly Pause Circuit Breaker (-2.5%).
+      1. Max 2 Simultaneous Trades (never 3!)
+      2. Zero Correlated Cluster Stacking (USD/GBP/JPY/CRYPTO/METALS) unless open trade
+         is already risk-free unlocked past +1.5R (`unlock_time <= new.entry_time`).
+      3. Zero Duplicate Same-Pair Concurrent Trades.
+      4. Daily Hard Stop (-1.0% = 2 full losses) & Weekly Pause Circuit Breaker (-2.5%).
     """
     stats = {"blocked_max2": 0, "blocked_correlation": 0, "blocked_circuit_breaker": 0}
     if not trades:
@@ -431,7 +456,6 @@ def apply_playbook_portfolio_guardrails(
         new_clusters = cfg.PAIR_CLUSTERS.get(tr.pair, {tr.pair})
         corr_conflict = False
         for act in active:
-            # Never stack two simultaneous open positions on the exact same pair
             if act.pair == tr.pair:
                 corr_conflict = True
                 break
@@ -452,13 +476,187 @@ def apply_playbook_portfolio_guardrails(
     return accepted, stats
 
 
+def india_new_regime_tax_fy26_27(annual_inr: float) -> float:
+    """FY 2026-27 (AY 2027-28) India New Tax Regime with Sec 87A/156 rebate <= ₹12L + marginal relief + surcharge + 4% cess."""
+    if annual_inr <= cfg.INDIA_TAX_ZERO_REBATE_INR:
+        return 0.0
+    slabs = [
+        (400_000.0, 0.00),
+        (400_000.0, 0.05),
+        (400_000.0, 0.10),
+        (400_000.0, 0.15),
+        (400_000.0, 0.20),
+        (400_000.0, 0.25),
+        (float("inf"), 0.30),
+    ]
+    rem = annual_inr
+    base_tax = 0.0
+    for width, rate in slabs:
+        chunk = min(rem, width)
+        base_tax += chunk * rate
+        rem -= chunk
+        if rem <= 0.0:
+            break
+    excess = annual_inr - cfg.INDIA_TAX_ZERO_REBATE_INR
+    if base_tax > excess:
+        base_tax = excess
+    surcharge = 0.0
+    if annual_inr > 20_000_000.0:
+        surcharge = base_tax * 0.25
+    elif annual_inr > 10_000_000.0:
+        surcharge = base_tax * 0.15
+    elif annual_inr > 5_000_000.0:
+        surcharge = base_tax * 0.10
+    return (base_tax + surcharge) * 1.04
+
+
+def compute_the5ers_inr_net_takehome(
+    gross_monthly_usd: float,
+    split: float = cfg.PROP_PAYOUT_SPLIT,
+    firm_fee_pct: float = cfg.THE5ERS_WITHDRAW_FEE_PCT,
+    usd_inr: float = cfg.USD_INR_RATE,
+) -> Dict[str, float]:
+    """Convert funded monthly gross USD profit into exact after-split, after-The5ers, after-Rise, after-India-tax USD & INR."""
+    trader_share_usd = max(0.0, gross_monthly_usd) * split
+    after_firm_usd = trader_share_usd * (1.0 - firm_fee_pct)
+    after_rise_usd = max(0.0, after_firm_usd - cfg.RISE_FLAT_FEE_USD) * (1.0 - cfg.RISE_FX_MARGIN_PCT)
+    annual_pretax_inr = after_rise_usd * usd_inr * 12.0
+    annual_tax_inr = india_new_regime_tax_fy26_27(annual_pretax_inr)
+    annual_net_inr = max(0.0, annual_pretax_inr - annual_tax_inr)
+    monthly_net_inr = annual_net_inr / 12.0
+    monthly_net_usd = monthly_net_inr / usd_inr if usd_inr > 0 else 0.0
+    return {
+        "gross_mo_usd": round(gross_monthly_usd, 2),
+        "after_firm_mo_usd": round(after_firm_usd, 2),
+        "net_mo_usd": round(monthly_net_usd, 2),
+        "net_mo_inr": round(monthly_net_inr, 0),
+        "net_yr_inr": round(annual_net_inr, 0),
+        "tax_yr_inr": round(annual_tax_inr, 0),
+    }
+
+
+def run_the5ers_monte_carlo_inr(
+    monthly_matrix: Dict[str, float],
+    trade_max_dd_pct: float,
+    base_risk_pct: float = cfg.RISK_PER_TRADE,
+    n_trials: int = cfg.MC_TRIALS,
+    block_len: int = cfg.MC_BLOCK_LEN,
+    seed: int = cfg.MC_SEED,
+) -> Dict:
+    """
+    NEW v2.2 Empirical 10,000-Trial The5ers High Stakes Classic (8%+5%, 10% Static DD)
+    Block-Bootstrap Monte Carlo + 12-Month High-Water-Mark Funded Survival & India INR Net Take-Home.
+    Uses real monthly returns + conservative intramonth dip cushion (trade_dd - month_dd).
+    """
+    if not monthly_matrix or len(monthly_matrix) < 6 or base_risk_pct <= 0:
+        return {"valid": False}
+
+    ordered_months = [monthly_matrix[k] for k in sorted(monthly_matrix.keys())]
+    rets_base = np.array(ordered_months, dtype=np.float64) / 100.0
+    n = len(rets_base)
+    if np.all(rets_base == 0.0):
+        return {"valid": False}
+
+    # Month-end max DD vs actual trade-level max DD -> conservative intramonth dip pad
+    eq_hist = np.cumprod(1.0 + rets_base)
+    peak_hist = np.maximum.accumulate(np.insert(eq_hist, 0, 1.0))[1:]
+    month_dd = float(np.max((peak_hist - eq_hist) / np.maximum(peak_hist, 1e-9)))
+    trade_dd = max(0.0, float(trade_max_dd_pct) / 100.0)
+    intra_pad_base = max(0.015, trade_dd - month_dd)
+
+    b_len = max(1, min(block_len, n))
+    max_eval_mos = 60 - (60 % b_len)
+    n_eval_blocks = max_eval_mos // b_len
+    n_fund_blocks = 12 // b_len
+
+    results_by_risk: Dict[str, Dict] = {}
+    for target_risk in (0.005, 0.0065):
+        rng = np.random.default_rng(seed)
+        scale = target_risk / base_risk_pct
+        r_s = rets_base * scale
+        dip = intra_pad_base * scale
+        blocks = np.array([[r_s[(i + k) % n] for k in range(b_len)] for i in range(n)])
+
+        def _sim_phase(target_pct: float, dd_cap: float = 0.10):
+            idx = rng.integers(0, n, size=(n_trials, n_eval_blocks))
+            paths = blocks[idx].reshape(n_trials, max_eval_mos)
+            intra = rng.uniform(0.0, dip, size=(n_trials, max_eval_mos))
+            eq_end = 1.0 + np.cumsum(paths, axis=1)
+            eq_prev = np.concatenate([np.ones((n_trials, 1)), eq_end[:, :-1]], axis=1)
+            eq_low = np.minimum(eq_prev, eq_end) - intra * 0.5
+            hit_dd = eq_low <= (1.0 - dd_cap)
+            hit_tgt = eq_end >= (1.0 + target_pct)
+            f_dd = np.where(hit_dd.any(axis=1), hit_dd.argmax(axis=1) + 1, max_eval_mos + 1)
+            f_tgt = np.where(hit_tgt.any(axis=1), hit_tgt.argmax(axis=1) + 1, max_eval_mos + 1)
+            ok = (f_tgt < f_dd) & (f_tgt <= max_eval_mos)
+            return ok, f_tgt
+
+        ok1, m1 = _sim_phase(0.08, 0.10)
+        ok2, m2 = _sim_phase(0.05, 0.10)
+        both_ok = ok1 & ok2
+        pass_pct = float(both_ok.mean() * 100.0)
+        if both_ok.any():
+            tot_m = m1[both_ok] + m2[both_ok]
+            med_mos = float(np.median(tot_m))
+            p75_mos = float(np.percentile(tot_m, 75))
+        else:
+            med_mos = 0.0
+            p75_mos = 0.0
+
+        # 12-Month High-Water-Mark Funded Survival & Real Net Payout Simulation
+        rng_f = np.random.default_rng(seed + 81)
+        f_idx = rng_f.integers(0, n, size=(n_trials, n_fund_blocks))
+        f_paths = blocks[f_idx].reshape(n_trials, 12)
+        f_intra = rng_f.uniform(0.0, dip, size=(n_trials, 12))
+        survive = np.ones(n_trials, dtype=bool)
+        tot_prof = np.zeros(n_trials, dtype=np.float64)
+        eq_f = np.ones(n_trials, dtype=np.float64)
+        for m in range(12):
+            prev_f = eq_f.copy()
+            eq_f = eq_f + f_paths[:, m]
+            low_f = np.minimum(prev_f, eq_f) - f_intra[:, m] * 0.5
+            survive &= ~(low_f <= 0.90)
+            prof_m = np.where(survive & (eq_f > 1.0), eq_f - 1.0, 0.0)
+            tot_prof += prof_m
+            eq_f = np.where(survive & (eq_f > 1.0), 1.0, eq_f)
+
+        surv_12m_pct = float(survive.mean() * 100.0)
+        avg_gross_mo_pct = float((tot_prof[survive].mean() / 12.0) * 100.0) if survive.any() else 0.0
+
+        net_10k = compute_the5ers_inr_net_takehome(10_000.0 * (avg_gross_mo_pct / 100.0))
+        net_25k = compute_the5ers_inr_net_takehome(25_000.0 * (avg_gross_mo_pct / 100.0))
+
+        key = f"{target_risk*100:.2f}%"
+        results_by_risk[key] = {
+            "pass_pct": round(pass_pct, 1),
+            "median_months": round(med_mos, 1),
+            "p75_months": round(p75_mos, 1),
+            "expected_tries": round(100.0 / pass_pct, 2) if pass_pct > 0 else 99.0,
+            "funded_12m_survival_pct": round(surv_12m_pct, 1),
+            "funded_avg_gross_mo_pct": round(avg_gross_mo_pct, 2),
+            "acct_10k": net_10k,
+            "acct_25k": net_25k,
+        }
+
+    return {
+        "valid": True,
+        "trials": n_trials,
+        "months_sampled": n,
+        "intramonth_dip_pad_pct": round(intra_pad_base * 100.0, 2),
+        "usd_inr_rate": cfg.USD_INR_RATE,
+        "risk_050": results_by_risk["0.50%"],
+        "risk_065": results_by_risk["0.65%"],
+    }
+
+
 def evaluate_trade_set(
     trades: List[TradeRecord],
     risk_pct: float = cfg.RISK_PER_TRADE,
     starting_equity: float = cfg.STARTING_EQUITY,
     min_trades_gate: int = cfg.MIN_TOTAL_TRADES,
+    pair_risk_caps: Optional[Dict[str, float]] = None,
 ) -> Dict:
-    """Compute complete Option A + Playbook Dual-Goal metrics."""
+    """Compute complete Option A + Playbook Dual-Goal metrics (supporting per-pair volatility risk caps)."""
     if not trades:
         return _empty_metrics(risk_pct)
 
@@ -483,16 +681,25 @@ def evaluate_trade_set(
     prop_month_eq = starting_equity
     cur_prop_mon: Optional[str] = None
 
+    caps = pair_risk_caps or {}
+
     for tr in ordered:
         day_key = tr.exit_time.strftime("%Y-%m-%d")
         mon_key = tr.exit_time.strftime("%Y-%m")
 
-        eff_risk = min(risk_pct, cfg.GBPJPY_MAX_RISK_PCT) if tr.pair == "GBP/JPY" else risk_pct
-        eff_stress_risk = (
-            min(cfg.STRESS_RISK_PER_TRADE, cfg.GBPJPY_MAX_RISK_PCT)
-            if tr.pair == "GBP/JPY"
-            else cfg.STRESS_RISK_PER_TRADE
-        )
+        # Resolve effective risk respecting GBP/JPY hard cap & optional per-pair crypto vol cap
+        eff_risk = risk_pct
+        if tr.pair in caps:
+            eff_risk = min(eff_risk, float(caps[tr.pair]))
+        if tr.pair == "GBP/JPY":
+            eff_risk = min(eff_risk, cfg.GBPJPY_MAX_RISK_PCT)
+
+        eff_stress_risk = cfg.STRESS_RISK_PER_TRADE
+        if tr.pair in caps and risk_pct > 0:
+            ratio = min(1.0, float(caps[tr.pair]) / risk_pct)
+            eff_stress_risk = cfg.STRESS_RISK_PER_TRADE * ratio
+        if tr.pair == "GBP/JPY":
+            eff_stress_risk = min(eff_stress_risk, cfg.GBPJPY_MAX_RISK_PCT)
 
         if day_key not in daily_start_eq:
             daily_start_eq[day_key] = equity
@@ -518,7 +725,7 @@ def evaluate_trade_set(
             if cur_prop_mon is not None and prop_month_eq > starting_equity:
                 prop_month_eq = starting_equity
             cur_prop_mon = mon_key
-            prop_monthly_usd.setdefault(mon_key, 0.0)
+        prop_monthly_usd.setdefault(mon_key, 0.0)
         prop_risk_usd = min(prop_month_eq * eff_risk, starting_equity * eff_risk)
         p_usd = prop_risk_usd * tr.net_r
         prop_month_eq = max(1.0, prop_month_eq + p_usd)

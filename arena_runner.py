@@ -1,12 +1,12 @@
 """
-Demon-Vanitas Legendary Quant Arena (v2.1 — Round 2 Finals + Upgraded Pure FRVP + 15m Gold Lab)
+Demon-Vanitas Legendary Quant Arena (v2.2 — Round 3 Grand Finals + 15m Gold FRVP Fix + The5ers Monte Carlo INR)
 Main Orchestrator
 Modes:
-  - offline_cached (DEFAULT): 0 Twelve Data credits, <60s runtime using cached 1H Parquet
-  - full_arena: Sync newest bars + run full 1H Arena + Round 2 Pair-Gated Finals
-  - gold_15m_lab: Fetches/caches real 15min XAU/USD data (~10-15 credits) and runs head-to-head
-                  Legacy Close vs Upgraded Limit-Retest Gold FRVP Trap showdown
-  - fetch_only: Warms 1H Parquet cache only
+  - offline_cached (DEFAULT): 0 Twelve Data credits, <60s runtime using cached 1H Parquet (348,960 bars)
+  - gold_15m_lab_offline:     0 Twelve Data credits, <15s runtime using cached 15min Gold Parquet (60,000 bars)
+  - gold_15m_lab:             Syncs/fetches 15min XAU/USD data + runs 4-way v2.2 Gold FRVP Ablation Lab
+  - full_arena:               Sync newest 1H bars + run full 1H Arena + Round 2 & Round 3 Grand Finals
+  - fetch_only:               Warms 1H Parquet cache only
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ import argparse
 import os
 import sys
 import time
-from typing import Dict, List, Tuple
+from typing import Dict, List, Set, Tuple
 
 import arena_config as cfg
 from backtest_engine import (
@@ -27,21 +27,21 @@ from backtest_engine import (
 from data_cache import load_universe
 from indicators import compute_features
 from reporting import compile_reports, send_telegram_report
-from strategies import GOLD_15M_LAB_STRATEGIES, get_strategies
+from strategies import GOLD_15M_LAB_STRATEGIES, get_finals_aux_strategies, get_strategies
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Demon-Vanitas Legendary Quant Arena v2.1")
+    parser = argparse.ArgumentParser(description="Demon-Vanitas Legendary Quant Arena v2.2")
     parser.add_argument(
         "--division",
         default=os.getenv("ARENA_DIVISION", "all"),
         choices=["all", "finals", "div1", "div2", "div3"],
-        help="Division to run (all = 13 contenders + 5 Finals | finals = Pair-Gated Finals + Upgraded Gold FRVP)",
+        help="Division to run (all = 13 contenders + 8 Finals | finals = Round 2+3 Finals + Gold FRVP)",
     )
     parser.add_argument(
         "--mode",
         default=os.getenv("ARENA_MODE", "offline_cached"),
-        choices=["offline_cached", "full_arena", "gold_15m_lab", "fetch_only"],
+        choices=["offline_cached", "gold_15m_lab_offline", "full_arena", "gold_15m_lab", "fetch_only"],
         help="Execution mode (default: offline_cached = 0 API credits, <60s)",
     )
     parser.add_argument(
@@ -58,7 +58,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--report-dir",
         default=cfg.REPORT_DIR,
-        help="Directory for separate Monthly Return, Expectancy & Finals reports",
+        help="Directory for separate Monthly Return, Expectancy, Finals & The5ers INR reports",
     )
     parser.add_argument(
         "--no-telegram",
@@ -73,12 +73,13 @@ def _run_gold_15m_lab(
     cache_dir: str,
     report_dir: str,
     send_tg: bool,
-    offline: bool = False,
+    offline: bool = True,
 ) -> Dict:
     t0 = time.monotonic()
-    print("=" * 76)
-    print(f"DEMON-VANITAS 15m GOLD FRVP TRAP LAB v2.1 | TF={cfg.GOLD_LAB_TIMEFRAME} | RISK={risk_pct*100:.2f}%")
-    print("=" * 76)
+    mode_tag = "OFFLINE 0-CREDIT" if offline else "LIVE SYNC"
+    print("=" * 78)
+    print(f"DEMON-VANITAS 15m GOLD FRVP ABLATION LAB v2.2 ({mode_tag}) | TF={cfg.GOLD_LAB_TIMEFRAME} | RISK={risk_pct*100:.2f}%")
+    print("=" * 78)
 
     data_map, data_meta, credits_used = load_universe(
         pairs=["XAU/USD"],
@@ -92,11 +93,11 @@ def _run_gold_15m_lab(
     if df is None or len(df) < 220:
         raise RuntimeError(
             "No valid 15min XAU/USD data available (>= 220 bars). "
-            "Check TWELVEDATA_API_KEY secret or cached XAU_USD_15min.parquet."
+            "Run once with mode='gold_15m_lab' to warm XAU_USD_15min.parquet."
         )
 
     feat = compute_features(df)
-    print(f"[15m LAB] Computed features on {len(feat):,} real 15m Gold bars.")
+    print(f"[15m LAB] Computed causal features on {len(feat):,} real 15m Gold bars.")
 
     portfolio_results: List[Dict] = []
     pair_results: List[Dict] = []
@@ -131,7 +132,7 @@ def _run_gold_15m_lab(
         portfolio_results.append(metrics)
         pair_results.append(dict(metrics))
         print(
-            f"  [15m GOLD] {strat.name:34s} | Tr={metrics['trades']:4d} | WR={metrics['win_rate_pct']:5.1f}% | "
+            f"  [15m GOLD] {strat.name:36s} | Tr={metrics['trades']:4d} | WR={metrics['win_rate_pct']:5.1f}% | "
             f"Exp={metrics['expectancy_r']:+6.3f}R | PF={metrics['profit_factor']:.2f} | DD={metrics['max_dd_pct']:5.2f}%"
         )
 
@@ -141,10 +142,10 @@ def _run_gold_15m_lab(
         data_meta=data_meta,
         credits_used=credits_used,
         report_dir=report_dir,
-        run_label="v2.1 15m Gold FRVP Lab",
+        run_label=f"v2.2 15m Gold FRVP Lab ({mode_tag})",
         timeframe=cfg.GOLD_LAB_TIMEFRAME,
     )
-    print(f"\n[DONE] 15m Gold FRVP Lab finished in {time.monotonic() - t0:.1f}s.")
+    print(f"\n[DONE] 15m Gold FRVP Ablation Lab finished in {time.monotonic() - t0:.1f}s.")
     if send_tg:
         sent = send_telegram_report(outputs["digest_text"])
         print(f"[TELEGRAM] Broadcast status: {'SENT' if sent else 'SKIPPED/FAILED'}")
@@ -159,6 +160,10 @@ def run_arena(
     report_dir: str = cfg.REPORT_DIR,
     send_tg: bool = True,
 ) -> Dict:
+    if mode == "gold_15m_lab_offline":
+        return _run_gold_15m_lab(
+            risk_pct=risk_pct, cache_dir=cache_dir, report_dir=report_dir, send_tg=send_tg, offline=True
+        )
     if mode == "gold_15m_lab":
         return _run_gold_15m_lab(
             risk_pct=risk_pct, cache_dir=cache_dir, report_dir=report_dir, send_tg=send_tg, offline=False
@@ -167,11 +172,11 @@ def run_arena(
     t0 = time.monotonic()
     offline = mode == "offline_cached"
 
-    print("=" * 76)
-    print(f"DEMON-VANITAS LEGENDARY QUANT ARENA v2.1 | Option A (${cfg.STARTING_EQUITY:,.0f}) | TF={cfg.TIMEFRAME}")
-    print(f"DIV={division} | MODE={mode} | RISK={risk_pct*100:.2f}% | PLAYBOOK GUARDRAILS=STRICT")
+    print("=" * 78)
+    print(f"DEMON-VANITAS LEGENDARY QUANT ARENA v2.2 | Option A (${cfg.STARTING_EQUITY:,.0f}) | TF={cfg.TIMEFRAME}")
+    print(f"DIV={division} | MODE={mode} | RISK={risk_pct*100:.2f}% | FX=₹{cfg.USD_INR_RATE:.2f}/USD | MC={cfg.MC_TRIALS:,}")
     print(f"PAIRS ({len(cfg.PAIRS)}): {', '.join(cfg.PAIRS)}")
-    print("=" * 76)
+    print("=" * 78)
 
     data_map, data_meta, credits_used = load_universe(
         pairs=cfg.PAIRS,
@@ -194,7 +199,7 @@ def run_arena(
             "Run once with mode='full_arena' if cache has expired."
         )
 
-    print("\n[FEATURES] Computing causal 1H + 4H + Pure SMC + Fixed Prior-Day FRVP + 5d FRVP + DST Session...")
+    print("\n[FEATURES] Computing causal 1H + 4H + EMA Fan + Holiday Blackout + Pure SMC + FRVP + DST Session...")
     feat_map = {}
     for sym, df in valid_pairs.items():
         ft0 = time.monotonic()
@@ -276,7 +281,28 @@ def run_arena(
         )
 
     if division in ("all", "finals"):
-        print("\n[ROUND 2 FINALS] Evaluating Pair-Gated Pure All-Star Portfolios under strict Playbook Guardrails...")
+        needed_aux: Set[Tuple[str, str]] = set()
+        for fmeta in cfg.FINALS_PORTFOLIOS.values():
+            for sym, sname in fmeta["assignments"]:
+                if (sym, sname) not in pair_trade_cache:
+                    needed_aux.add((sym, sname))
+
+        aux_by_name = {s.name: s for s in get_finals_aux_strategies()}
+        if needed_aux:
+            print(f"\n[V2.2 AUX] Simulating {len(needed_aux)} live-validated Anti-Chop/Holiday-Shielded pair legs...")
+            for sym, sname in sorted(needed_aux):
+                if sym not in feat_map or sname not in aux_by_name:
+                    continue
+                aux_strat = aux_by_name[sname]
+                pair_trade_cache[(sym, sname)] = simulate_pair_strategy(
+                    pair=sym,
+                    feat=feat_map[sym],
+                    strat=aux_strat,
+                    benchmark_start=cfg.BENCHMARK_START_DATE,
+                    benchmark_end=cfg.BENCHMARK_END_DATE,
+                )
+
+        print("\n[ROUND 3 GRAND FINALS] Evaluating Pair-Gated Pure All-Star Portfolios (FINALS_A .. FINALS_H)...")
         for fname, fmeta in cfg.FINALS_PORTFOLIOS.items():
             combined_raw: List[TradeRecord] = []
             for sym, sname in fmeta["assignments"]:
@@ -287,11 +313,13 @@ def run_arena(
                 risk_pct=risk_pct,
                 max_concurrent=cfg.MAX_CONCURRENT_PORTFOLIO_TRADES,
             )
+            pair_caps = fmeta.get("pair_risk_caps")
             f_metrics = evaluate_trade_set(
                 guarded,
                 risk_pct=risk_pct,
                 starting_equity=cfg.STARTING_EQUITY,
                 min_trades_gate=cfg.MIN_TOTAL_TRADES,
+                pair_risk_caps=pair_caps,
             )
             f_metrics.update({
                 "strategy": fname,
@@ -300,6 +328,7 @@ def run_arena(
                 "archetype": fmeta["archetype"],
                 "exit_mode": fmeta["exit_mode"],
                 "assignments": [f"{p}:{s}" for p, s in fmeta["assignments"]],
+                "pair_risk_caps": pair_caps or {},
                 "raw_signals_total": len(combined_raw),
                 "guard_blocked_max2": gstats["blocked_max2"],
                 "guard_blocked_corr": gstats["blocked_correlation"],
@@ -322,12 +351,12 @@ def run_arena(
         data_meta=data_meta,
         credits_used=credits_used,
         report_dir=report_dir,
-        run_label=f"v2.1 Round 2 Finals ({division.upper()})",
+        run_label=f"v2.2 Round 3 Grand Finals ({division.upper()})",
         timeframe=cfg.TIMEFRAME,
     )
 
     elapsed = time.monotonic() - t0
-    print(f"\n[DONE] Tournament v2.1 finished in {elapsed:.1f}s. Reports written to '{report_dir}/':")
+    print(f"\n[DONE] Tournament v2.2 finished in {elapsed:.1f}s. Reports written to '{report_dir}/':")
     for k, v in outputs.items():
         if k != "digest_text":
             print(f"  - {k:16s}: {v}")
