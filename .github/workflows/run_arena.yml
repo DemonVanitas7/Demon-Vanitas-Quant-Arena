@@ -1,4 +1,4 @@
-name: Demon-Vanitas Legendary Quant Arena v2.1 (Round 2 Finals)
+name: Demon-Vanitas Legendary Quant Arena v2.2 (Round 3 Grand Finals)
 
 on:
   workflow_dispatch:
@@ -15,17 +15,18 @@ on:
           - div2
           - div3
       mode:
-        description: "Run mode (offline_cached = 0 credits <60s | full_arena | gold_15m_lab | fetch_only)"
+        description: "Run mode (offline_cached = 0cr 1H | gold_15m_lab_offline = 0cr 15m | full_arena | gold_15m_lab | fetch_only)"
         required: true
         default: "offline_cached"
         type: choice
         options:
           - offline_cached
+          - gold_15m_lab_offline
           - full_arena
           - gold_15m_lab
           - fetch_only
       risk_pct:
-        description: "Risk per trade decimal (0.005 = 0.5% Playbook std, 0.01 = 1.0% post-lock A+)"
+        description: "Risk per trade decimal (0.005 = 0.5% Playbook std, 0.0065 = Eval speed, 0.01 = 1.0% stress)"
         required: true
         default: "0.005"
         type: string
@@ -51,7 +52,7 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Restore Twelve Data Parquet Cache (Reuses Round 1 348,960 1H Bars)
+      - name: Restore Twelve Data Parquet Cache (Reuses 348,960 1H + 60,000 15m Gold Bars)
         uses: actions/cache@v4
         with:
           path: data_cache
@@ -60,7 +61,7 @@ jobs:
             td-1h-cache-v2-
             td-1h-cache-
 
-      - name: Execute Legendary Quant Arena v2.1 (Round 2 Finals + Upgraded FRVP)
+      - name: Execute Legendary Quant Arena v2.2 (Round 3 Grand Finals + The5ers MC INR)
         env:
           TWELVEDATA_API_KEY: ${{ secrets.TWELVEDATA_API_KEY }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
@@ -70,10 +71,10 @@ jobs:
           ARENA_RISK_PCT: ${{ github.event.inputs.risk_pct }}
         run: python arena_runner.py
 
-      - name: Upload Separate Monthly Return, Expectancy & Finals Reports
+      - name: Upload Separate Monthly Return, Expectancy, Finals & The5ers INR Reports
         uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: legendary-arena-v21-reports-${{ github.run_number }}
+          name: legendary-arena-v22-reports-${{ github.run_number }}
           path: reports/
           retention-days: 90
